@@ -70,17 +70,27 @@ DB_HOST="$(node -e 'try { process.stdout.write(new URL(process.argv[1]).host) } 
 [ -n "$DB_USER" ] && [ -n "$DB_PASSWORD" ] && [ -n "$DB_HOST" ] || {
   echo "could not parse CLAVIS_DATABASE_URL" >&2; exit 1; }
 
-# Decoding is what makes these bytes possible, and the decoded password then
-# travels through the bundle .env, where Compose's dotenv parser expands `$`,
-# treats ` #` as a comment and keeps quotes literal — no quoting style carries
-# arbitrary bytes through that file. Refuse here, loudly, rather than let
-# Keycloak fail password auth against Neon five minutes into a deploy with
-# nothing pointing at this line.
-case "$DB_PASSWORD" in
-  *[\$\#[:space:]\'\"]*)
-    echo "CLAVIS_DB_PASSWORD contains a character the bundle .env cannot carry (\$, #, quote or whitespace): rotate the Neon password without it" >&2
-    exit 1 ;;
-esac
+# --- what the bundle .env can carry -------------------------------------------
+# These values are written there unquoted, and Compose's dotenv parser expands
+# `$`, treats ` #` as a comment and gives quotes a meaning of their own; no
+# quoting style carries arbitrary bytes through that file. The damage would be
+# silent, too: a service gets a password that is almost right, and the deploy
+# fails five minutes later on an authentication error with nothing pointing
+# here. Refuse loudly instead, naming every offender and never its value.
+#
+# DB_USER and DB_PASSWORD are the decoded parts of CLAVIS_DATABASE_URL, which is
+# what makes such bytes possible in them at all.
+unsafe=0
+for name in DB_USER DB_PASSWORD CLAVIS_DATABASE_URL CLAVIS_STORAGE_CONNECTION_STRING \
+  KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD KEYCLOAK_API_CLIENT_SECRET \
+  ROOT_USERNAME ROOT_EMAIL ROOT_PASSWORD RESEND_API_KEY; do
+  case "${!name:-}" in
+    *[\$\#[:space:]\'\"]*)
+      echo "${name} contains a character the bundle .env cannot carry (\$, #, a quote or whitespace): change it for one without" >&2
+      unsafe=1 ;;
+  esac
+done
+[ "$unsafe" -eq 0 ] || exit 1
 
 # --- realm --------------------------------------------------------------------
 echo "==> rendering the realm"

@@ -113,7 +113,8 @@ issuer_claim=$(curl -s $INSECURE --max-time 15 \
 echo "=== 5. End-to-end token ==="
 token_for() {
   curl -s $INSECURE --max-time 20 \
-    -d "client_id=${CLIENT}" -d "username=$1" -d "password=$2" -d grant_type=password \
+    --data-urlencode "client_id=${CLIENT}" --data-urlencode "username=$1" \
+    --data-urlencode "password=$2" -d grant_type=password \
     "${expected}/protocol/openid-connect/token" | jq -r '.access_token // empty'
 }
 T_ROOT=$(token_for "${ROOT_USERNAME:-root}" "${ROOT_PASSWORD:?}")

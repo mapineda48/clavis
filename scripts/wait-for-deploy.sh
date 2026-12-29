@@ -19,16 +19,27 @@ set -uo pipefail
 TIMEOUT_SECONDS="${DEPLOY_TIMEOUT_SECONDS:-1500}"
 INTERVAL=10
 
-# Under the staging resolver the chain is signed by Let's Encrypt's test CA and
-# is not in any trust store. Certificate VALIDITY is asserted separately, by
-# smoke-production.sh; here we only need to reach the service.
-INSECURE=""
-[ "${CLAVIS_CERT_RESOLVER:-staging}" = "staging" ] && INSECURE="-k"
+# How long the new release may go without a certificate of its own. An order takes
+# well under a minute, and a failed one is never retried (see below).
+CERT_GRACE_SECONDS=300
+
+# Certificate VALIDITY is asserted separately, by smoke-production.sh. Here it is
+# ignored under either resolver, because telling "not deployed yet" from "deployed
+# without a certificate" takes reading the release through a bad one.
+fetch() { curl -sk --max-time 10 "$1" 2>/dev/null; }
+
+# Traefik answers with this one whenever it has none for the name. Nothing else
+# looks wrong: the containers are healthy and every route works.
+default_certificate() {
+  echo | timeout 10 openssl s_client -connect "$1:443" -servername "$1" 2>/dev/null \
+    | openssl x509 -noout -subject 2>/dev/null | grep -qi 'TRAEFIK DEFAULT CERT'
+}
 
 echo "Waiting for https://${CLAVIS_APP_FQDN} to serve ${DEPLOY_RELEASE} (up to ${TIMEOUT_SECONDS}s)"
 
 deadline=$(( SECONDS + TIMEOUT_SECONDS ))
 last=""
+bare_since=""
 while [ "$SECONDS" -lt "$deadline" ]; do
   # The release the host is actually serving, published into the SPA's runtime
   # configuration at container start.
@@ -37,11 +48,24 @@ while [ "$SECONDS" -lt "$deadline" ]; do
   # PREVIOUS deployment answers /api/health perfectly well, so the wait returned
   # immediately and the smoke suite ran against the old stack — passing, or
   # failing, for reasons that had nothing to do with what was just published.
-  served=$(curl -s $INSECURE --max-time 10 "https://${CLAVIS_APP_FQDN}/config.js" 2>/dev/null \
+  served=$(fetch "https://${CLAVIS_APP_FQDN}/config.js" \
     | sed -n "s/.*release: *'\([^']*\)'.*/\1/p")
 
-  if [ "$served" = "$DEPLOY_RELEASE" ]; then
-    ready=$(curl -s $INSECURE --max-time 10 "https://${CLAVIS_API_FQDN}/api/health/ready" 2>/dev/null)
+  if [ "$served" = "$DEPLOY_RELEASE" ] && default_certificate "$CLAVIS_APP_FQDN"; then
+    bare_since="${bare_since:-$SECONDS}"
+    if [ $(( SECONDS - bare_since )) -ge "$CERT_GRACE_SECONDS" ]; then
+      echo "The new release is up, but Traefik has no certificate for ${CLAVIS_APP_FQDN} and is" >&2
+      echo "answering with its built-in one. The ACME order failed, and Traefik does not" >&2
+      echo "retry a failed order until it restarts." >&2
+      echo "To recover: check that the three names resolve to the droplet, then run Deploy" >&2
+      echo "again, which recreates Traefik. If it fails twice, read Traefik's log before a" >&2
+      echo "third attempt: Let's Encrypt limits failed validations." >&2
+      exit 1
+    fi
+    state="serving the new release, but with Traefik's built-in certificate"
+  elif [ "$served" = "$DEPLOY_RELEASE" ]; then
+    bare_since=""
+    ready=$(fetch "https://${CLAVIS_API_FQDN}/api/health/ready")
     status=$(printf '%s' "$ready" | jq -r '.status // empty' 2>/dev/null)
     if [ "$status" = "ok" ]; then
       echo "Converged after $((SECONDS))s: serving ${served}, readiness ok."
