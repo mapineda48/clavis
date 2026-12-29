@@ -349,7 +349,15 @@ Full detail in `docs/deployment.md`. The ones that bite hardest:
 - `azurerm_storage_container` reads the storage ACCOUNT on every refresh, which
   the pipeline's identity cannot do. Do not move the containers to EDGE.
 - `terraform output -raw` prints nothing and exits **0** on an empty state. Use
-  `platform_output` from `scripts/_ci.sh`.
+  `platform_output` from `scripts/_ci.sh`. Outputs also **survive** a failed
+  replacement: ask `droplet_in_state` whether there is a droplet, never
+  `droplet_ipv4`.
+- Traefik does **not** retry a failed ACME order: it serves its built-in
+  certificate until it restarts. Running Deploy again recreates it.
+- `DPkg::Lock::Timeout` covers the dpkg lock only, not `apt-get update` nor the
+  download archive. In cloud-init every `apt-get` goes through `retry`.
+- Secrets written into the bundle `.env` cannot contain `$`, `#`, quotes or
+  whitespace. A new one goes in the check in `build-deploy-bundle.sh` too.
 - cloud-init runs `runcmd` with **dash**. `set -euxo pipefail` aborts on the
   `set` line itself and nothing below it runs; the only symptom is
   `cloud-init status: error` on a host where nothing was installed.

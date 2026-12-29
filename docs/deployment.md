@@ -128,16 +128,23 @@ Everything is manual, from the Actions tab, and only from `main`: the
 |---|---|---|
 | **Infra** | `apply` | Creates the droplet, the firewall and the three DNS records. ~2 min, plus ~3 min of cloud-init. |
 | **Deploy** | — | Publishes a bundle and waits for the host to serve it, then runs the smoke test. Runs automatically after **Images**; with no droplet in the Terraform state a preflight job skips the run cleanly instead of failing. |
-| **Infra** | `apply` + `replace_droplet` | Rebuilds the droplet with a fresh storage SAS. Run **Deploy** afterwards. |
+| **Infra** | `apply` + `replace_droplet` | Rebuilds the droplet with a fresh storage SAS, after the same 12-minute wait as `destroy`. Run **Deploy** afterwards. |
 | **Infra** | `destroy` | Removes the droplet and the records. The certificates, the attachments and the database survive. Waits 12 minutes first so the host's 10-minute ACME backup timer gets one tick before the droplet dies; `skip_acme_flush` skips the wait when nothing was issued recently. |
 
 `Infra apply` on an existing droplet is a no-op unless cloud-init changed, in
 which case the droplet is **replaced** — that is deliberate, since DigitalOcean
 user-data is immutable for a droplet's life. The SAS is not counted as a change,
-although every run mints a new one.
+although every run mints a new one. Whenever the plan replaces a live droplet, the
+apply waits out the ACME backup window first, like `destroy` does.
+
+**The three GHCR packages (`api`, `app` and `auth`) have to be public.** Neither
+**Deploy**, which resolves their digests, nor the droplet, which pulls them, logs
+in to `ghcr.io`. GitHub creates a package as private, so after the first
+**Images** run its visibility has to be changed once, in the package's settings.
 
 The very first time, in this order: apply PLATFORM, create the settings below,
-let **Images** finish on `main`, **Infra** `apply`, **Deploy**. The first
+let **Images** finish on `main`, check that the packages are public, **Infra**
+`apply`, **Deploy**. The first
 convergence is the slow one: Keycloak builds its schema in an empty database.
 That is also the only time `KC_BOOTSTRAP_ADMIN_*` is used. Keycloak creates its
 administrator together with the `master` realm and never looks at those values
@@ -243,6 +250,14 @@ store**. Sharing one file does not work: Traefik loads every certificate it
 finds into a single store and serves by SNI, so a staging certificate satisfies
 the request and the production resolver never orders anything.
 
+**A failed order is not retried.** Traefik logs the error and goes on serving its
+built-in certificate until its configuration changes or it restarts; the daily
+check only renews certificates it already has. `wait-for-deploy.sh` recognises
+that certificate and stops five minutes after the new release is up, instead of
+waiting for something that will not happen. Running **Deploy** again is the
+recovery, because every deploy recreates Traefik. Check first that the three names
+resolve to the droplet: Let's Encrypt limits failed validations as well.
+
 Switch with the `CLAVIS_CERT_RESOLVER` environment variable. Use `staging` while
 changing anything about the edge.
 
@@ -276,6 +291,10 @@ repository.
 *read* and *delete*, `firewall:update` as well, and the reads those depend on:
 `actions:read`, `image:read`, `regions:read`, `sizes:read`, `snapshot:read` and
 `vpc:read`.
+
+None of these values may contain `$`, `#`, a quote or whitespace, a trailing line
+break included. They travel through the bundle's `.env`, where Compose would alter
+them silently, so the build refuses them and names the variable.
 
 **The state of PLATFORM holds secret values** — the database password and the DNS
 token — because that is how Terraform hands them to the workflows. The state
@@ -406,7 +425,10 @@ that works. The API creates the container only when it holds an account key
 
 **An expired SAS looks like an empty container through the mount.** The host used
 to read that as "nothing published yet" and exit 0 every minute. It now asks over
-HTTPS first and treats 401 and 403 as errors.
+HTTPS first and treats 401 and 403 as errors, and a 404 too unless Azure says
+`BlobNotFound`: a missing *container* answers 404 as well. The mount is a fallback
+only for a host that has no release yet. Later on, a stale pointer read through it
+names an older release, and following it would roll the stack back.
 
 **`azurerm_storage_container` reads the storage account**, even when it is given
 `storage_account_id`: the provider needs it to compute the container's URL. An
@@ -416,6 +438,18 @@ in PLATFORM.
 **`terraform output -raw` succeeds against an empty state**, printing nothing.
 Only a state that has *other* outputs makes it fail. `platform_output` in
 `scripts/_ci.sh` checks for emptiness.
+
+**An output outlives the resource it describes.** When a replacement destroys the
+old droplet and then fails to create the new one, `droplet_ipv4` is still in the
+state. Whether there is a droplet is therefore asked of the resources, and with
+`terraform state pull`: `state list` exits 1 both for a state that does not exist
+yet and for one that cannot be read, which here have to mean opposite things.
+
+**`DPkg::Lock::Timeout` covers one lock out of three.** `apt-get update` locks the
+package lists and `apt-get install` the download archive, both without any
+timeout, while a fresh Ubuntu is running its own apt jobs. cloud-init's
+`packages:` waits thirty seconds and then boots on without them. The template
+installs everything through a `retry` function instead.
 
 **`terraform init` installs the providers the STATE mentions, too.** A directory
 holding just a `backend` block looks like a cheap way to read another stack's
