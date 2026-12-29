@@ -21,3 +21,26 @@ output "database_url" {
     neon_project.clavis.database_name,
   )
 }
+
+# Sensitive only because the workflows that read it have public logs.
+output "storage_account_name" {
+  description = "Shared storage account both containers live in"
+  sensitive   = true
+  value       = data.terraform_remote_state.core.outputs.storage_account_name
+}
+
+output "deploy_container" {
+  description = "Container for the deploy bundles and the ACME stores"
+  value       = azurerm_storage_container.deploy.name
+}
+
+output "attachments_container" {
+  description = "Container for the API's attachments"
+  value       = azurerm_storage_container.attachments.name
+}
+
+output "cloudflare_dns_token" {
+  description = "Token the Infra workflow manages the edge stack's DNS records with"
+  sensitive   = true
+  value       = cloudflare_account_token.dns_ci.value
+}

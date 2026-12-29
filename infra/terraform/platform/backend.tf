@@ -8,7 +8,7 @@
 
 terraform {
   backend "azurerm" {
-    resource_group_name = "rg-mapineda48-states"
+    resource_group_name = "rg-mapineda48-shared"
     container_name      = "tfstate"
     key                 = "clavis/platform.tfstate"
     use_azuread_auth    = true
