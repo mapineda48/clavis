@@ -6,10 +6,14 @@
 # infra/deploy/ and are readable, lintable files in the repository.
 #
 # What is deliberately NOT here: application secrets. The only credential in
-# user-data is a SAS scoped to a single blob container. DigitalOcean serves
-# user-data unauthenticated on the metadata endpoint for the droplet's whole
-# life and it cannot be cleared, so everything else is fetched from the private
-# blob container at boot instead.
+# user-data is a SAS scoped to a single blob container, without delete rights
+# and good for seven days at most. DigitalOcean serves user-data unauthenticated
+# on the metadata endpoint for the droplet's whole life and it cannot be cleared,
+# so everything else is fetched from the private blob container at boot instead.
+#
+# The other side of that: once the SAS expires this host cannot see new deploys,
+# cannot save a renewed certificate, and would not come back from a reboot,
+# because docker requires the mount. Replacing the droplet is what renews it.
 
 package_update: true
 package_upgrade: false
@@ -52,7 +56,10 @@ runcmd:
   # fact is recorded, because a droplet that refuses to boot is worse than a
   # droplet whose exact patch level is written down and reported.
   - curl -fsSL -o /tmp/ms-prod.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
-  - dpkg -i /tmp/ms-prod.deb
+  # apt-get rather than dpkg, for the lock timeout set in /etc/apt/apt.conf.d:
+  # a fresh Ubuntu runs its own apt jobs at boot, and dpkg fails at once when it
+  # finds the lock taken, which under `set -e` ends this script right here.
+  - apt-get install -y /tmp/ms-prod.deb
   - apt-get update
   - apt-get install -y blobfuse2=2.5.4 || apt-get install -y blobfuse2
   - blobfuse2 version | tee /etc/clavis/versions

@@ -1,28 +1,24 @@
-provider "azurerm" {
-  features {}
-  # Authenticate the storage data plane with the workload identity instead of a
-  # shared key. The federated service principal holds Storage Blob Data
-  # Contributor on both accounts.
-  storage_use_azuread = true
-}
+# ------------------------------------------------------------------------------
+# EDGE: everything that exists only while the demo is up.
+#
+# `Infra destroy` deletes all of it, so nothing here may be worth keeping. What
+# has to survive (the database, and the two blob containers) is in ./platform.
+#
+# That stack's state is not read from here: `terraform_remote_state` copies every
+# output it finds into the reader's own state, and two of those are credentials.
+# The Infra workflow passes in what this stack needs and nothing else.
+# ------------------------------------------------------------------------------
 
+# CLOUDFLARE_API_TOKEN: the limited token the platform stack declares.
 provider "cloudflare" {}
 
 provider "digitalocean" {}
 
-# ------------------------------------------------------------------------------
-# Core state: the Cloudflare zone and the storage account are owned by the
-# mapineda48/devops repository. This state consumes them, it never manages them.
-# ------------------------------------------------------------------------------
-data "terraform_remote_state" "core" {
-  backend = "azurerm"
-
-  config = {
-    resource_group_name  = var.core_state_resource_group_name
-    storage_account_name = var.core_state_storage_account_name
-    container_name       = var.core_state_container_name
-    key                  = var.core_state_key
-    use_azuread_auth     = true
+# The zone is shared with other sites. It is looked up, never managed, and the
+# only records created in it are the three at the bottom of this file.
+data "cloudflare_zone" "main" {
+  filter = {
+    name = var.zone_name
   }
 }
 
@@ -30,104 +26,6 @@ locals {
   app_fqdn  = "${var.app_subdomain}.${var.zone_name}"
   api_fqdn  = "${var.api_subdomain}.${var.zone_name}"
   auth_fqdn = "${var.auth_subdomain}.${var.zone_name}"
-
-  storage_account_name = data.terraform_remote_state.core.outputs.storage_account_name
-  storage_account_key  = data.terraform_remote_state.core.outputs.storage_account_primary_access_key
-  deploy_container     = data.terraform_remote_state.core.outputs.deploy_container_name
-
-  storage_connection_string = join(";", [
-    "DefaultEndpointsProtocol=https",
-    "AccountName=${local.storage_account_name}",
-    "AccountKey=${local.storage_account_key}",
-    "EndpointSuffix=core.windows.net",
-  ])
-}
-
-# ------------------------------------------------------------------------------
-# Attachments container. In development the API talks to Azurite; in production
-# it talks to this.
-# ------------------------------------------------------------------------------
-resource "azurerm_storage_container" "attachments" {
-  name                  = var.attachments_container
-  storage_account_id    = data.terraform_remote_state.core.outputs.storage_account_id
-  container_access_type = "private"
-}
-
-# ------------------------------------------------------------------------------
-# SAS tokens.
-#
-# Two of them, on purpose:
-#
-#   * blobfuse2 gets a SERVICE SAS scoped to the deploy container only. It is
-#     the one credential that has to travel inside cloud-init user-data, and on
-#     DigitalOcean user-data is readable from the metadata service for the
-#     droplet's entire life and cannot be cleared. Keeping it container-scoped
-#     bounds what an attacker who reads it can touch.
-#
-#   * the API gets an ACCOUNT SAS, delivered inside the deploy bundle and never
-#     through metadata. It needs `create` because the storage plugin calls
-#     createIfNotExists() on startup, and a service SAS without that permission
-#     turns into a permanent 503 on the readiness probe that reads like "blob
-#     storage is down".
-#
-# Both are driven by a time_rotating resource rather than timestamp(), which
-# would mint a new token on every plan and show a permanent diff.
-# ------------------------------------------------------------------------------
-resource "time_rotating" "sas" {
-  rotation_days = var.sas_rotation_days
-}
-
-data "azurerm_storage_account_blob_container_sas" "deploy" {
-  connection_string = local.storage_connection_string
-  container_name    = local.deploy_container
-  https_only        = true
-
-  start  = time_rotating.sas.rfc3339
-  expiry = timeadd(time_rotating.sas.rfc3339, "${var.sas_validity_days * 24}h")
-
-  permissions {
-    read   = true
-    add    = true
-    create = true
-    write  = true
-    delete = true
-    list   = true
-  }
-}
-
-data "azurerm_storage_account_sas" "attachments" {
-  connection_string = local.storage_connection_string
-  https_only        = true
-  signed_version    = "2022-11-02"
-
-  start  = time_rotating.sas.rfc3339
-  expiry = timeadd(time_rotating.sas.rfc3339, "${var.sas_validity_days * 24}h")
-
-  resource_types {
-    service   = true
-    container = true
-    object    = true
-  }
-
-  services {
-    blob  = true
-    queue = false
-    table = false
-    file  = false
-  }
-
-  permissions {
-    read    = true
-    write   = true
-    delete  = true
-    list    = true
-    add     = true
-    create  = true
-    update  = false
-    process = false
-    tag     = false
-    filter  = false
-  }
 }
 
 # ------------------------------------------------------------------------------
@@ -139,15 +37,9 @@ resource "digitalocean_ssh_key" "break_glass" {
 }
 
 locals {
-  blobfuse_config = templatefile("${path.module}/templates/blobfuse2.yaml.tftpl", {
-    account_name = local.storage_account_name
-    container    = local.deploy_container
-    sas_token    = data.azurerm_storage_account_blob_container_sas.deploy.sas
-  })
-
   deploy_env = join("\n", [
-    "CLAVIS_STORAGE_ACCOUNT=${local.storage_account_name}",
-    "CLAVIS_DEPLOY_CONTAINER=${local.deploy_container}",
+    "CLAVIS_STORAGE_ACCOUNT=${var.storage_account_name}",
+    "CLAVIS_DEPLOY_CONTAINER=${var.deploy_container}",
     "CLAVIS_DEPLOY_PREFIX=${var.deploy_prefix}",
     "CLAVIS_APP_FQDN=${local.app_fqdn}",
     "CLAVIS_API_FQDN=${local.api_fqdn}",
@@ -158,7 +50,6 @@ locals {
   # Files shipped verbatim. Base64 keeps YAML indentation out of the picture
   # entirely, which is where hand-built cloud-init usually breaks.
   host_files = [
-    { path = "/etc/blobfuse2.yaml", mode = "0600", b64 = base64encode(local.blobfuse_config) },
     { path = "/etc/clavis/deploy.env", mode = "0644", b64 = base64encode(local.deploy_env) },
 
     { path = "/opt/clavis/bin/reconcile.sh", mode = "0755", b64 = filebase64("${path.module}/../deploy/scripts/reconcile.sh") },
@@ -177,15 +68,36 @@ locals {
     { path = "/etc/systemd/system/docker.service.d/clavis-deps.conf", mode = "0644", b64 = filebase64("${path.module}/../deploy/systemd/docker-clavis-deps.conf") },
 
     { path = "/etc/ssh/sshd_config.d/00-clavis-hardening.conf", mode = "0600", b64 = filebase64("${path.module}/../deploy/host/sshd-hardening.conf") },
+    { path = "/etc/apt/apt.conf.d/50clavis-lock-timeout", mode = "0644", b64 = filebase64("${path.module}/../deploy/host/apt-lock-timeout.conf") },
     { path = "/etc/apt/apt.conf.d/51clavis-unattended-upgrades", mode = "0644", b64 = filebase64("${path.module}/../deploy/host/unattended-upgrades.conf") },
     { path = "/etc/fail2ban/jail.d/clavis-sshd.local", mode = "0644", b64 = filebase64("${path.module}/../deploy/host/fail2ban-sshd.conf") },
     { path = "/etc/docker/daemon.json", mode = "0644", b64 = filebase64("${path.module}/../deploy/host/docker-daemon.json") },
     { path = "/etc/sysctl.d/60-clavis.conf", mode = "0644", b64 = filebase64("${path.module}/../deploy/host/sysctl.conf") },
   ]
 
-  cloud_init = templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
-    files = local.host_files
-  })
+  # The user-data, rendered twice from the same inputs. `live` is what the
+  # droplet boots with. `revision` differs in one thing, the SAS, and exists only
+  # to be hashed: the workflow mints a new SAS on every run, so a hash that
+  # included it would replace a healthy droplet each time somebody applied an
+  # unrelated change.
+  cloud_init = {
+    for variant, sas in {
+      live     = var.deploy_container_sas
+      revision = "not-part-of-the-revision"
+      } : variant => templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
+        files = concat([
+          {
+            path = "/etc/blobfuse2.yaml"
+            mode = "0600"
+            b64 = base64encode(templatefile("${path.module}/templates/blobfuse2.yaml.tftpl", {
+              account_name = var.storage_account_name
+              container    = var.deploy_container
+              sas_token    = sas
+            }))
+          },
+        ], local.host_files)
+    })
+  }
 }
 
 resource "digitalocean_droplet" "main" {
@@ -194,20 +106,52 @@ resource "digitalocean_droplet" "main" {
   size       = var.droplet_size
   image      = var.droplet_image
   ssh_keys   = [digitalocean_ssh_key.break_glass.id]
-  user_data  = local.cloud_init
+  user_data  = local.cloud_init.live
   monitoring = true
   ipv6       = false
 
   # user_data is baked at creation and is immutable for the droplet's life, so a
-  # change to it has to replace the droplet. Making that explicit beats
-  # discovering that an "applied" change never reached the host.
+  # change to it can only be delivered by a new droplet, and the provider would
+  # replace this one on ANY difference, a fresh SAS included.
+  #
+  # Hence the pair: `ignore_changes` hides the attribute, and the revision hash
+  # brings back exactly the changes that matter. On a replacement Terraform plans
+  # from the configuration "with no ignored values", so the new droplet does get
+  # the new SAS. `-replace` takes the same path, and is how a SAS is renewed.
   lifecycle {
+    ignore_changes       = [user_data]
     replace_triggered_by = [terraform_data.cloud_init_revision]
+
+    precondition {
+      condition = alltrue([
+        nonsensitive(var.storage_account_name != ""),
+        var.deploy_container != "",
+        nonsensitive(var.deploy_container_sas != ""),
+        var.deploy_container_sas_expires_at != "",
+      ])
+      error_message = "The deploy container or its SAS is missing: the Infra workflow reads one, mints the other and passes both in. Without them the host boots and never mounts anything."
+    }
   }
 }
 
+# Left sensitive, so a plan reports that it changed without printing it. The
+# account name is the only part of that document a reader of this repository does
+# not have, and a short name is easily recovered from the hash of everything else.
 resource "terraform_data" "cloud_init_revision" {
-  input = sha256(local.cloud_init)
+  input = sha256(local.cloud_init.revision)
+}
+
+# When the SAS baked into the RUNNING droplet stops working, which is not when
+# the one minted by the latest run does. Recorded once per droplet, so a deploy
+# can refuse up front instead of waiting for a host that can no longer read what
+# is published to it.
+resource "terraform_data" "deploy_sas_expiry" {
+  input = var.deploy_container_sas_expires_at
+
+  lifecycle {
+    ignore_changes       = [input]
+    replace_triggered_by = [digitalocean_droplet.main.id]
+  }
 }
 
 resource "digitalocean_firewall" "main" {
@@ -264,24 +208,17 @@ resource "digitalocean_firewall" "main" {
 # own Let's Encrypt certificate and it costs nothing.
 # ------------------------------------------------------------------------------
 resource "cloudflare_dns_record" "app" {
-  zone_id = data.terraform_remote_state.core.outputs.cloudflare_zone_id
+  zone_id = data.cloudflare_zone.main.zone_id
   name    = var.app_subdomain
   type    = "A"
   content = digitalocean_droplet.main.ipv4_address
   ttl     = 60
   proxied = false
   comment = "Managed by Terraform - Clavis SPA"
-
-  lifecycle {
-    precondition {
-      condition     = data.terraform_remote_state.core.outputs.cloudflare_zone_name == var.zone_name
-      error_message = "The core state manages a different Cloudflare zone than var.zone_name."
-    }
-  }
 }
 
 resource "cloudflare_dns_record" "api" {
-  zone_id = data.terraform_remote_state.core.outputs.cloudflare_zone_id
+  zone_id = data.cloudflare_zone.main.zone_id
   name    = var.api_subdomain
   type    = "A"
   content = digitalocean_droplet.main.ipv4_address
@@ -291,7 +228,7 @@ resource "cloudflare_dns_record" "api" {
 }
 
 resource "cloudflare_dns_record" "auth" {
-  zone_id = data.terraform_remote_state.core.outputs.cloudflare_zone_id
+  zone_id = data.cloudflare_zone.main.zone_id
   name    = var.auth_subdomain
   type    = "A"
   content = digitalocean_droplet.main.ipv4_address
