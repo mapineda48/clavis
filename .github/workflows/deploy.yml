@@ -41,8 +41,7 @@ jobs:
   # `droplet_ipv4` is the signal because `terraform destroy` removes the outputs
   # from the state, the droplet is the resource a deploy actually needs (it is
   # the convergence host and the DNS target), and a half-destroyed state that
-  # still holds, say, the attachments container must still read as "no
-  # infrastructure".
+  # still holds, say, a DNS record must still read as "no infrastructure".
   #
   # The intent: `workflow_run` fires on every push to main while the stack is
   # down most of the time, so a missing droplet has to be a clean skip rather
@@ -57,6 +56,7 @@ jobs:
 
     outputs:
       exists: ${{ steps.check.outputs.exists }}
+      sha: ${{ steps.vet.outputs.sha }}
 
     env:
       TF_IN_AUTOMATION: "true"
@@ -66,14 +66,33 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TFSTATE_STORAGE_ACCOUNT: ${{ secrets.TFSTATE_STORAGE_ACCOUNT }}
 
     steps:
-      # The same ref as `publish`: a dispatch naming an explicit commit would
-      # otherwise vet main's infra/terraform while publish deploys that commit.
+      # For a `workflow_run` event `github.sha` is the head of the default
+      # branch AT TRIGGER TIME, not the commit the Images run built. Two pushes
+      # in quick succession would make the deploy check out a commit whose
+      # images do not exist yet.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit || github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      # The production environment only admits runs from main, but that is about
+      # the ref the RUN belongs to, which is main for any dispatch made there.
+      # The `commit` input would walk straight past it: everything below executes
+      # scripts from the commit it names, with every production secret at hand.
+      # Before any of those scripts runs, and before logging in anywhere.
+      - name: Refuse a commit that is not on main
+        id: vet
+        run: |
+          sha=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::${sha} is not on main. Only merged commits can be deployed."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Azure login (OIDC)
         uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
@@ -85,7 +104,7 @@ jobs:
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: 1.15.7
+          terraform_version: 1.17.2
           terraform_wrapper: false
 
       # `output -json` rather than `output -raw … || true`, because the two
@@ -96,14 +115,23 @@ jobs:
       # droplet and reported a green skip, silently losing the deploy.
       - name: Look for a droplet in the state
         id: check
-        working-directory: infra/terraform
         run: |
-          terraform init -lockfile=readonly >/dev/null
-          outputs=$(terraform output -json)
+          . scripts/_ci.sh
+          tf_init infra/terraform >/dev/null
+          outputs=$(terraform -chdir=infra/terraform output -json)
           droplet=$(printf '%s' "$outputs" | jq -r '.droplet_ipv4.value // empty')
           if [ -n "$droplet" ]; then
+            # The droplet reads what is published here with a SAS that was baked
+            # in when it was created and lives seven days. Past that it cannot
+            # see a new bundle, so publishing one would end twenty minutes later
+            # in a timeout that says nothing about the cause.
+            expires=$(printf '%s' "$outputs" | jq -r '.deploy_sas_expires_at.value // empty')
+            if [ "$(date -u -d "$expires" +%s)" -le "$(date -u -d '+1 hour' +%s)" ]; then
+              echo "::error::The droplet's access to the deploy container ends at ${expires}. Run Infra with action=apply and replace_droplet=true, then deploy again."
+              exit 1
+            fi
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "infrastructure is up, droplet ${droplet}"
+            echo "infrastructure is up, droplet ${droplet}, storage access until ${expires}"
             exit 0
           fi
           # An absent droplet is a SKIP, not a failure: exit 0 and let `needs`
@@ -129,6 +157,7 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TFSTATE_STORAGE_ACCOUNT: ${{ secrets.TFSTATE_STORAGE_ACCOUNT }}
       CLAVIS_APP_FQDN: ${{ vars.CLAVIS_APP_FQDN }}
       CLAVIS_API_FQDN: ${{ vars.CLAVIS_API_FQDN }}
       CLAVIS_AUTH_FQDN: ${{ vars.CLAVIS_AUTH_FQDN }}
@@ -139,17 +168,22 @@ jobs:
       CLAVIS_ACME_EMAIL: ${{ secrets.CLAVIS_ACME_EMAIL }}
 
     steps:
-      # For a `workflow_run` event `github.sha` is the head of the default
-      # branch AT TRIGGER TIME, not the commit the Images run built. Two pushes
-      # in quick succession would make the deploy check out a commit whose
-      # images do not exist yet.
+      # Exactly the commit `preflight` vetted, not the input resolved again.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit || github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ needs.preflight.outputs.sha }}
 
-      - name: Resolve the commit being deployed
-        run: echo "DEPLOY_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      # The release is what the host converges on, and it is NOT the commit: the
+      # bundle also carries configuration and a storage SAS that expires, so
+      # deploying the same commit again has to reach the host.
+      - name: Name the release being deployed
+        run: |
+          sha=$(git rev-parse HEAD)
+          {
+            echo "DEPLOY_SHA=$sha"
+            echo "DEPLOY_RELEASE=${sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_ENV"
 
       - name: Set up Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -166,7 +200,7 @@ jobs:
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: 1.15.7
+          terraform_version: 1.17.2
           terraform_wrapper: false
 
       # The workflow reads what Terraform owns rather than duplicating it in
@@ -175,21 +209,17 @@ jobs:
       # swallowed by echo's own exit 0, so an empty value reaches GITHUB_ENV and
       # only surfaces later as `--account-name ""`.
       - name: Read the infrastructure outputs
-        working-directory: infra/terraform
         run: |
-          terraform init -lockfile=readonly >/dev/null
-          storage_account=$(terraform output -raw storage_account_name)
-          deploy_container=$(terraform output -raw deploy_container)
-          deploy_prefix=$(terraform output -raw deploy_prefix)
-          attachments_container=$(terraform output -raw attachments_container)
-          connection_string=$(terraform output -raw attachments_connection_string)
-          echo "::add-mask::${connection_string}"
+          . scripts/_ci.sh
+          tf_init infra/terraform >/dev/null
+          storage_account=$(terraform -chdir=infra/terraform output -raw storage_account_name)
+          deploy_container=$(terraform -chdir=infra/terraform output -raw deploy_container)
+          deploy_prefix=$(terraform -chdir=infra/terraform output -raw deploy_prefix)
+          mask "$storage_account"
           {
             echo "CLAVIS_STORAGE_ACCOUNT=$storage_account"
             echo "CLAVIS_DEPLOY_CONTAINER=$deploy_container"
             echo "CLAVIS_DEPLOY_PREFIX=$deploy_prefix"
-            echo "CLAVIS_ATTACHMENTS_CONTAINER=$attachments_container"
-            echo "CLAVIS_STORAGE_CONNECTION_STRING=$connection_string"
           } >> "$GITHUB_ENV"
 
       # `outputs.imageid` from the build is a LOCAL config id and is not
@@ -206,9 +236,11 @@ jobs:
             echo "CLAVIS_${var}_IMAGE=ghcr.io/${repo}/${image}@${digest}" >> "$GITHUB_ENV"
           done
 
+      # The two credentials that are not GitHub secrets are obtained in the step
+      # that consumes them and die with its shell. GITHUB_ENV would hand them to
+      # every later step and print them, masked or not, in each one's header.
       - name: Build the bundle
         env:
-          CLAVIS_DATABASE_URL: ${{ secrets.CLAVIS_DATABASE_URL }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           KC_BOOTSTRAP_ADMIN_USERNAME: ${{ secrets.KC_BOOTSTRAP_ADMIN_USERNAME }}
           KC_BOOTSTRAP_ADMIN_PASSWORD: ${{ secrets.KC_BOOTSTRAP_ADMIN_PASSWORD }}
@@ -217,21 +249,40 @@ jobs:
           ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}
           MAIL_FROM: ${{ vars.MAIL_FROM }}
           KEYCLOAK_SMTP_FROM: ${{ vars.KEYCLOAK_SMTP_FROM }}
-          CLAVIS_ADMIN_ALLOWLIST_RAW: ${{ vars.ADMIN_ALLOWED_CIDRS }}
-        run: bash scripts/build-deploy-bundle.sh
+          # The secret wins, for the reason given in infra.yml: a variable is
+          # printed in clear and this one is somebody's address.
+          CLAVIS_ADMIN_ALLOWLIST_RAW: ${{ secrets.ADMIN_ALLOWED_CIDRS || vars.ADMIN_ALLOWED_CIDRS }}
+        run: |
+          . scripts/_ci.sh
+
+          platform_init
+          CLAVIS_DATABASE_URL=$(platform_output database_url)
+          mask_database_url "$CLAVIS_DATABASE_URL"
+
+          # What the API does with an attachment (create, read, delete) plus the
+          # listing its readiness probe relies on.
+          CLAVIS_ATTACHMENTS_CONTAINER=$(platform_output attachments_container)
+          mint_container_sas "$CLAVIS_STORAGE_ACCOUNT" "$CLAVIS_ATTACHMENTS_CONTAINER" rcwdl
+          CLAVIS_STORAGE_CONNECTION_STRING="BlobEndpoint=https://${CLAVIS_STORAGE_ACCOUNT}.blob.core.windows.net;SharedAccessSignature=${SAS_TOKEN}"
+          mask "$CLAVIS_STORAGE_CONNECTION_STRING"
+          echo "ATTACHMENTS_EXPIRE_AT=$SAS_EXPIRES_AT" >> "$GITHUB_ENV"
+
+          export CLAVIS_DATABASE_URL CLAVIS_ATTACHMENTS_CONTAINER CLAVIS_STORAGE_CONNECTION_STRING
+          bash scripts/build-deploy-bundle.sh
 
       - name: Publish to blob storage
         run: |
           base="${CLAVIS_DEPLOY_PREFIX}"
+          bundle=$(jq -r .bundle dist/current.json)
           az storage blob upload --auth-mode login --overwrite \
             --account-name "$CLAVIS_STORAGE_ACCOUNT" --container-name "$CLAVIS_DEPLOY_CONTAINER" \
-            --name "${base}/bundles/${DEPLOY_SHA}.tar.gz" --file dist/bundle.tar.gz -o none
+            --name "${base}/bundles/${bundle}" --file dist/bundle.tar.gz -o none
           # current.json LAST: until it points at the new bundle, nothing on the
           # host changes, so a failed upload above leaves the running stack alone.
           az storage blob upload --auth-mode login --overwrite \
             --account-name "$CLAVIS_STORAGE_ACCOUNT" --container-name "$CLAVIS_DEPLOY_CONTAINER" \
             --name "${base}/current.json" --file dist/current.json -o none
-          echo "published ${DEPLOY_SHA}"
+          echo "published ${DEPLOY_RELEASE}"
 
       - name: Wait for the host to converge
         run: bash scripts/wait-for-deploy.sh
@@ -254,4 +305,5 @@ jobs:
             echo "| API | https://${CLAVIS_API_FQDN} |"
             echo "| Auth | https://${CLAVIS_AUTH_FQDN} |"
             echo "| Certificate | \`${CLAVIS_CERT_RESOLVER}\` |"
+            echo "| Attachments SAS expires | ${ATTACHMENTS_EXPIRE_AT:-not minted} |"
           } >> "$GITHUB_STEP_SUMMARY"
