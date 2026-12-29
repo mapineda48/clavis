@@ -56,27 +56,41 @@ trap cleanup EXIT
 
 SAS=$(sed -n 's/^[[:space:]]*sas:[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' /etc/blobfuse2.yaml)
 status=000
+code=""
 if [ -n "$SAS" ]; then
   POINTER_URL="https://${CLAVIS_STORAGE_ACCOUNT}.blob.core.windows.net/${CLAVIS_DEPLOY_CONTAINER}/${CLAVIS_DEPLOY_PREFIX}/current.json?${SAS#\?}"
   # No -f: the status is the answer, and curl still exits non-zero (and prints
   # 000) when there was no answer at all.
-  status=$(curl -sS --max-time 30 -H 'Cache-Control: no-cache' -o "$CURRENT_JSON" -w '%{http_code}' "$POINTER_URL") || true
+  answer=$(curl -sS --max-time 30 -H 'Cache-Control: no-cache' -o "$CURRENT_JSON" \
+    -w '%{http_code} %header{x-ms-error-code}' "$POINTER_URL") || true
+  read -r status code <<<"$answer" || true
 fi
 
 case "$status" in
   200) ;;
-  404) log "no desired state published yet"; exit 0 ;;
+  # Only a missing BLOB means that nothing was published. The container missing
+  # is a 404 as well, and that one is a broken installation.
+  404)
+    if [ "$code" = BlobNotFound ]; then log "no desired state published yet"; exit 0; fi
+    echo "reconcile: the deploy container cannot be read (HTTP 404 ${code:-without an error code})" >&2
+    exit 1 ;;
   # The SAS lives seven days and this host cannot renew it: it was delivered in
   # user-data, which is immutable. Falling back to the mount would be worse than
   # useless, because the mount uses the same SAS: every read fails there too, and
   # "the pointer is not there" used to be read as "nothing published", exit 0,
   # every minute, for ever. The running stack is unaffected, so fail and say so.
   401|403)
-    echo "reconcile: storage refused this host's SAS (HTTP ${status}); it has most likely expired. Run Infra with action=apply and replace_droplet=true." >&2
+    echo "reconcile: storage refused this host's SAS (HTTP ${status} ${code}); it has most likely expired. Run Infra with action=apply and replace_droplet=true." >&2
     exit 1 ;;
-  # Anything else is the network or Azure having a moment: degrade to "possibly
-  # stale" instead of "no deploys at all".
+  # Anything else is the network or Azure having a moment, and the mount is
+  # worth a try only on a host that has nothing yet. Once a release is recorded,
+  # a stale pointer names an OLDER one, and following it would roll the stack
+  # back. Staying put costs a minute; the timer asks again.
   *)
+    if [ -s "$STATE" ]; then
+      echo "reconcile: could not read the pointer over HTTPS (HTTP ${status}); staying on $(cat "$STATE")" >&2
+      exit 1
+    fi
     log "could not read the pointer over HTTPS (HTTP ${status}); falling back to the mount (may be stale)"
     [ -s "${BASE}/current.json" ] || { echo "reconcile: the pointer is not readable through the mount either" >&2; exit 1; }
     cp "${BASE}/current.json" "$CURRENT_JSON" ;;
