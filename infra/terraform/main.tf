@@ -145,12 +145,16 @@ resource "terraform_data" "cloud_init_revision" {
 # the one minted by the latest run does. Recorded once per droplet, so a deploy
 # can refuse up front instead of waiting for a host that can no longer read what
 # is published to it.
+#
+# `triggers_replace` and not `replace_triggered_by`: a droplet deleted outside
+# Terraform comes back as a plain create, which the latter does not count as a
+# change, and the date of the droplet that is gone would stay on record.
 resource "terraform_data" "deploy_sas_expiry" {
-  input = var.deploy_container_sas_expires_at
+  input            = var.deploy_container_sas_expires_at
+  triggers_replace = digitalocean_droplet.main.id
 
   lifecycle {
-    ignore_changes       = [input]
-    replace_triggered_by = [digitalocean_droplet.main.id]
+    ignore_changes = [input]
   }
 }
 
