@@ -208,10 +208,13 @@
   max-width: 100%;
 }
 
-.clavis-html button,
-.clavis-html input,
-.clavis-html select,
-.clavis-html textarea {
+/* :where() keeps this at element weight. As `.clavis-html button` it outranked every
+   single-class rule below, so the primary button lost its white label, its weight
+   and its size to the inherited ones. */
+:where(.clavis-html) button,
+:where(.clavis-html) input,
+:where(.clavis-html) select,
+:where(.clavis-html) textarea {
   font: inherit;
   color: inherit;
 }
