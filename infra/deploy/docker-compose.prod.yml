@@ -202,7 +202,8 @@ services:
       KC_PROXY_HEADERS: xforwarded
       # Single node on a disposable host: no JGroups discovery, no cluster.
       KC_CACHE: local
-      # Honoured only on the boot that creates the master realm.
+      # Honoured only by the process that creates the master realm, which on an
+      # empty database is keycloak-import below and not this service.
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?}
       # KC_HEALTH_ENABLED and KC_METRICS_ENABLED are baked into the image. A
@@ -261,6 +262,16 @@ services:
       KC_HOSTNAME: https://${CLAVIS_AUTH_FQDN:?}
       KC_HTTP_ENABLED: "true"
       KC_CACHE: local
+      # On an EMPTY database this one-shot is the first Keycloak process to run,
+      # so it is the one that creates the master realm: bootstrap() does that for
+      # any command, imports, and then creates the temporary admin in the same
+      # transaction, but only from these two variables and only that once. Without
+      # them the realm is born with no administrator, and the `keycloak` service
+      # finds master already there and ignores its own copy for ever. Nothing
+      # fails: the API has its own service account, so the deploy goes green and
+      # the console is simply unreachable. On later deploys they do nothing.
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?}
     volumes:
       - ./realm:/import:ro
     networks: [clavis-net]
