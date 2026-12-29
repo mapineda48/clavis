@@ -7,4 +7,7 @@ After=clavis-blobfuse2.service docker.service clavis-acme-restore.service
 Type=oneshot
 UMask=0077
 ExecStart=/opt/clavis/bin/reconcile.sh
-TimeoutStartSec=600
+# The first convergence against an empty database pulls every image, lets
+# Keycloak build its schema and then waits up to five minutes for health. A kill
+# halfway is survivable but leaves the import container running behind it.
+TimeoutStartSec=900

@@ -81,8 +81,10 @@ services:
       # cross-origin: CORS_ORIGINS on the api service is what allows it.
       CLAVIS_API_URL: https://${CLAVIS_API_FQDN:?}
       # Published in /config.js so the pipeline can tell a host that has
-      # converged from one that merely answers.
+      # converged from one that merely answers. The release is what it waits for:
+      # the same commit may be deployed again with other settings.
       CLAVIS_COMMIT: ${CLAVIS_COMMIT:-unknown}
+      CLAVIS_RELEASE: ${CLAVIS_RELEASE:-unknown}
     read_only: true
     tmpfs:
       - /run

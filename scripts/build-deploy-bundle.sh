@@ -31,7 +31,7 @@ require() {
   [ "$missing" -eq 0 ] || exit 1
 }
 
-require CLAVIS_APP_FQDN CLAVIS_API_FQDN CLAVIS_AUTH_FQDN CLAVIS_ACME_EMAIL CLAVIS_CERT_RESOLVER DEPLOY_SHA \
+require CLAVIS_APP_FQDN CLAVIS_API_FQDN CLAVIS_AUTH_FQDN CLAVIS_ACME_EMAIL CLAVIS_CERT_RESOLVER DEPLOY_SHA DEPLOY_RELEASE \
   CLAVIS_API_IMAGE CLAVIS_APP_IMAGE CLAVIS_AUTH_IMAGE \
   CLAVIS_DATABASE_URL CLAVIS_STORAGE_CONNECTION_STRING CLAVIS_ATTACHMENTS_CONTAINER \
   KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD \
@@ -143,6 +143,7 @@ CLAVIS_APP_FQDN=${CLAVIS_APP_FQDN}
 CLAVIS_API_FQDN=${CLAVIS_API_FQDN}
 CLAVIS_AUTH_FQDN=${CLAVIS_AUTH_FQDN}
 CLAVIS_COMMIT=${DEPLOY_SHA}
+CLAVIS_RELEASE=${DEPLOY_RELEASE}
 
 CLAVIS_API_IMAGE=${CLAVIS_API_IMAGE}
 CLAVIS_APP_IMAGE=${CLAVIS_APP_IMAGE}
@@ -207,10 +208,13 @@ chmod 0600 "$STAGE/.env"
 
 tar -czf dist/bundle.tar.gz -C "$STAGE" .
 
+# `release` is what the host compares. It names the bundle too, so every deploy
+# is a new blob and blobfuse2 has no cached content to serve in its place.
 cat > dist/current.json <<EOF
 {
+  "release": "${DEPLOY_RELEASE}",
   "commit": "${DEPLOY_SHA}",
-  "bundle": "${DEPLOY_SHA}.tar.gz",
+  "bundle": "${DEPLOY_RELEASE}.tar.gz",
   "images": {
     "api": "${CLAVIS_API_IMAGE}",
     "app": "${CLAVIS_APP_IMAGE}",
@@ -219,4 +223,4 @@ cat > dist/current.json <<EOF
 }
 EOF
 
-echo "==> bundle ready ($(stat -c %s dist/bundle.tar.gz) bytes) for ${DEPLOY_SHA}"
+echo "==> bundle ready ($(stat -c %s dist/bundle.tar.gz) bytes) for ${DEPLOY_RELEASE}"
