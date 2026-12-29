@@ -61,6 +61,7 @@ platform_output() {
 droplet_in_state() {
   local state
   state=$(terraform -chdir="$1" state pull) || return 1
+  # shellcheck disable=SC2034  # read by the step that sources this file
   DROPLET_EXISTS=$(printf '%s' "$state" | jq -rs '[.[].resources[]?
     | select(.type == "digitalocean_droplet" and .name == "main") | .instances[]?] | length > 0')
 }
