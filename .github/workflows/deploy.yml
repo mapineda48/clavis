@@ -122,8 +122,7 @@ jobs:
             # in when it was created and lives seven days. Past that it cannot
             # see a new bundle, so publishing one would end twenty minutes later
             # in a timeout that says nothing about the cause.
-            outputs=$(terraform -chdir=infra/terraform output -json)
-            expires=$(printf '%s' "$outputs" | jq -r '.deploy_sas_expires_at.value // empty')
+            expires="$DROPLET_SAS_EXPIRES_AT"
             if [ -z "$expires" ]; then
               echo "::error::There is a droplet, but the last Infra apply did not finish: the state does not say when its storage access ends. Run Infra with action=apply, then deploy again."
               exit 1

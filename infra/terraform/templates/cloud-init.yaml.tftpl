@@ -43,9 +43,12 @@ runcmd:
   # wrong moment makes apt-get fail at once (see apt-lock-timeout.conf for the
   # one that can be waited for), and under `set -e` that ends this script with
   # nothing after it installed. Five minutes of retries, then a real failure.
+  # Error-Mode=any because `update` otherwise exits 0 when an index fails to
+  # download, and the retry would stop there with the package still unknown.
+  # Then the tolerant form, so that an index nothing here needs cannot end the boot.
   - retry() { n=0; until "$@"; do n=$((n+1)); [ "$n" -lt 30 ] || return 1; sleep 10; done; }
   - export DEBIAN_FRONTEND=noninteractive
-  - retry apt-get update
+  - retry apt-get update -o APT::Update::Error-Mode=any || retry apt-get update
   - retry apt-get install -y apt-transport-https ca-certificates curl fail2ban fuse3 gnupg jq unattended-upgrades
 
   # --- host baseline --------------------------------------------------------
@@ -57,10 +60,10 @@ runcmd:
   # Pinned. If the pin is unavailable the newest is installed instead and the
   # fact is recorded, because a droplet that refuses to boot is worse than a
   # droplet whose exact patch level is written down and reported.
-  - curl -fsSL -o /tmp/ms-prod.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
+  - retry curl -fsSL -o /tmp/ms-prod.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
   # apt-get rather than dpkg, which ignores the lock timeout.
   - retry apt-get install -y /tmp/ms-prod.deb
-  - retry apt-get update
+  - retry apt-get update -o APT::Update::Error-Mode=any || retry apt-get update
   # Retried as a pair: retrying the pin alone would spend five minutes on a
   # version that is simply gone before trying the newest.
   - retry sh -c "apt-get install -y blobfuse2=2.5.4 || apt-get install -y blobfuse2"
@@ -68,10 +71,10 @@ runcmd:
 
   # --- docker ---------------------------------------------------------------
   - install -m 0755 -d /etc/apt/keyrings
-  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - retry curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
   - chmod a+r /etc/apt/keyrings/docker.asc
   - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list
-  - retry apt-get update
+  - retry apt-get update -o APT::Update::Error-Mode=any || retry apt-get update
   # Pinned, same deal as blobfuse2: Docker's apt repository keeps only a handful
   # of patch levels, so the pin WILL go stale, and falling back to the newest is
   # better than a droplet that never finishes booting. The `docker --version`

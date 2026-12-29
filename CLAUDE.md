@@ -354,6 +354,8 @@ Full detail in `docs/deployment.md`. The ones that bite hardest:
   `droplet_ipv4`.
 - Traefik does **not** retry a failed ACME order: it serves its built-in
   certificate until it restarts. Running Deploy again recreates it.
+  `sniStrict` stays **off**: with it on Traefik refuses the handshake instead, and
+  a failed order looks like a host that is not up yet.
 - `DPkg::Lock::Timeout` covers the dpkg lock only, not `apt-get update` nor the
   download archive. In cloud-init every `apt-get` goes through `retry`.
 - Secrets written into the bundle `.env` cannot contain `$`, `#`, quotes or

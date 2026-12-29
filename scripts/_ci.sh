@@ -50,10 +50,12 @@ platform_output() {
 
 # Whether a stack's state holds the droplet. $1 = stack directory, already
 # initialised. Leaves `true` or `false` in DROPLET_EXISTS, and fails when the
-# state cannot be READ, which must never pass for "no droplet".
+# state cannot be READ, which must never pass for "no droplet". The date that
+# droplet's storage access ends goes in DROPLET_SAS_EXPIRES_AT, empty when the
+# apply that created it never got as far as recording one.
 #
-# The resource, not the `droplet_ipv4` output: when a replacement fails after
-# destroying the old droplet, the output is still there with its address.
+# The resources, not the outputs: when a replacement fails halfway, the outputs
+# still describe the droplet that is gone.
 #
 # `state pull` rather than `state list`, because the latter exits 1 both for a
 # state that does not exist yet and for one it cannot read. The whole state goes
@@ -63,7 +65,11 @@ droplet_in_state() {
   state=$(terraform -chdir="$1" state pull) || return 1
   # shellcheck disable=SC2034  # read by the step that sources this file
   DROPLET_EXISTS=$(printf '%s' "$state" | jq -rs '[.[].resources[]?
-    | select(.type == "digitalocean_droplet" and .name == "main") | .instances[]?] | length > 0')
+    | select(.type == "digitalocean_droplet" and .name == "main") | .instances[]?] | length > 0') || return 1
+  # shellcheck disable=SC2034
+  DROPLET_SAS_EXPIRES_AT=$(printf '%s' "$state" | jq -rs '[.[].resources[]?
+    | select(.type == "terraform_data" and .name == "deploy_sas_expiry")
+    | .instances[0]?.attributes.output.value // empty] | first // empty')
 }
 
 # Mints a SAS for one container. $1 = account, $2 = container, $3 = permissions,

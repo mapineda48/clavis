@@ -23,10 +23,19 @@ INTERVAL=10
 # well under a minute, and a failed one is never retried (see below).
 CERT_GRACE_SECONDS=300
 
-# Certificate VALIDITY is asserted separately, by smoke-production.sh. Here it is
-# ignored under either resolver, because telling "not deployed yet" from "deployed
-# without a certificate" takes reading the release through a bad one.
+# Reads the release through whatever certificate is there, under either resolver:
+# telling "not deployed yet" from "deployed without a certificate" takes reading
+# it through a bad one.
 fetch() { curl -sk --max-time 10 "$1" 2>/dev/null; }
+
+# Readiness is what ends the wait, so in production it has to come over a
+# certificate a browser would accept. Otherwise a stored certificate that expired
+# while the stack was down passes here and fails the smoke test a second later,
+# with its renewal still in flight. Staging certificates are never trusted.
+READY_INSECURE=""
+[ "${CLAVIS_CERT_RESOLVER:-staging}" = "staging" ] && READY_INSECURE="-k"
+# shellcheck disable=SC2086  # empty on purpose under production
+fetch_ready() { curl -s $READY_INSECURE --max-time 10 "$1" 2>/dev/null; }
 
 # Traefik answers with this one whenever it has none for the name. Nothing else
 # looks wrong: the containers are healthy and every route works.
@@ -65,13 +74,13 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     state="serving the new release, but with Traefik's built-in certificate"
   elif [ "$served" = "$DEPLOY_RELEASE" ]; then
     bare_since=""
-    ready=$(fetch "https://${CLAVIS_API_FQDN}/api/health/ready")
+    ready=$(fetch_ready "https://${CLAVIS_API_FQDN}/api/health/ready")
     status=$(printf '%s' "$ready" | jq -r '.status // empty' 2>/dev/null)
     if [ "$status" = "ok" ]; then
       echo "Converged after $((SECONDS))s: serving ${served}, readiness ok."
       exit 0
     fi
-    state="serving the new release, readiness=${status:-<not json>}"
+    state="serving the new release, readiness=${status:-<no trusted answer yet>}"
   elif [ -n "$served" ]; then
     state="still serving ${served}"
   else
