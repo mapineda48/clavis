@@ -9,7 +9,7 @@ variable "project" {
 # --- hostnames ----------------------------------------------------------------
 
 variable "zone_name" {
-  description = "Cloudflare zone that owns the records. Must match the one in the core state."
+  description = "Cloudflare zone that owns the records"
   type        = string
   default     = "mapineda48.com"
 }
@@ -74,48 +74,22 @@ variable "ssh_allowed_cidrs" {
   default     = []
 }
 
-variable "admin_allowed_cidrs" {
-  description = <<-EOT
-    Sources allowed to reach the Keycloak administration console and the master
-    realm. Defaults to loopback, which reaches nobody: on a public demo the
-    console must be opened on purpose, never by omission.
-  EOT
-  type        = list(string)
-  default     = ["127.0.0.1/32"]
-}
-
-# --- core state ---------------------------------------------------------------
-
-variable "core_state_resource_group_name" {
-  description = "Resource group holding the core Terraform state"
-  type        = string
-  default     = "rg-mapineda48-tfstate"
-}
-
-variable "core_state_storage_account_name" {
-  description = "Storage account holding the core Terraform state"
-  type        = string
-  default     = "sttfstate2jk6opjz"
-}
-
-variable "core_state_container_name" {
-  description = "Blob container holding the core Terraform state"
-  type        = string
-  default     = "tfstate"
-}
-
-variable "core_state_key" {
-  description = "Blob key of the core Terraform state"
-  type        = string
-  default     = "core.tfstate"
-}
-
 # --- storage ------------------------------------------------------------------
+# Handed over by the Infra workflow, the first two from the platform stack's
+# outputs. Empty is accepted so that `destroy` can run without them; the
+# droplet's precondition refuses to create a host that way.
 
-variable "attachments_container" {
-  description = "Blob container backing Clavis attachments in production"
+variable "storage_account_name" {
+  description = "Storage account holding the deploy container. Sensitive only because logs here are public."
   type        = string
-  default     = "clavis-attachments"
+  sensitive   = true
+  default     = ""
+}
+
+variable "deploy_container" {
+  description = "Private container the deploy bundle and the ACME stores live in"
+  type        = string
+  default     = ""
 }
 
 variable "deploy_prefix" {
@@ -124,18 +98,22 @@ variable "deploy_prefix" {
   default     = "clavis"
 }
 
-variable "sas_rotation_days" {
+variable "deploy_container_sas" {
   description = <<-EOT
-    How often the SAS tokens are regenerated. A `time_rotating` resource drives
-    it rather than `timestamp()`, which would produce a perpetual diff and mint
-    a fresh token on every single plan.
+    User delegation SAS for the deploy container, without the leading `?`. The
+    account has shared keys disabled, so this is the only kind there is, and
+    Azure caps it at seven days.
+
+    Minted by the workflow rather than by a data source because the azurerm
+    provider can only sign with an account key.
   EOT
-  type        = number
-  default     = 30
+  type        = string
+  sensitive   = true
+  default     = ""
 }
 
-variable "sas_validity_days" {
-  description = "Lifetime of each generated SAS. Must exceed the rotation period."
-  type        = number
-  default     = 90
+variable "deploy_container_sas_expires_at" {
+  description = "When that SAS expires, as an ISO 8601 UTC timestamp"
+  type        = string
+  default     = ""
 }

@@ -31,7 +31,7 @@ require() {
   [ "$missing" -eq 0 ] || exit 1
 }
 
-require CLAVIS_APP_FQDN CLAVIS_API_FQDN CLAVIS_AUTH_FQDN CLAVIS_ACME_EMAIL CLAVIS_CERT_RESOLVER DEPLOY_SHA \
+require CLAVIS_APP_FQDN CLAVIS_API_FQDN CLAVIS_AUTH_FQDN CLAVIS_ACME_EMAIL CLAVIS_CERT_RESOLVER DEPLOY_SHA DEPLOY_RELEASE \
   CLAVIS_API_IMAGE CLAVIS_APP_IMAGE CLAVIS_AUTH_IMAGE \
   CLAVIS_DATABASE_URL CLAVIS_STORAGE_CONNECTION_STRING CLAVIS_ATTACHMENTS_CONTAINER \
   KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD \
@@ -70,17 +70,27 @@ DB_HOST="$(node -e 'try { process.stdout.write(new URL(process.argv[1]).host) } 
 [ -n "$DB_USER" ] && [ -n "$DB_PASSWORD" ] && [ -n "$DB_HOST" ] || {
   echo "could not parse CLAVIS_DATABASE_URL" >&2; exit 1; }
 
-# Decoding is what makes these bytes possible, and the decoded password then
-# travels through the bundle .env, where Compose's dotenv parser expands `$`,
-# treats ` #` as a comment and keeps quotes literal — no quoting style carries
-# arbitrary bytes through that file. Refuse here, loudly, rather than let
-# Keycloak fail password auth against Neon five minutes into a deploy with
-# nothing pointing at this line.
-case "$DB_PASSWORD" in
-  *[\$\#[:space:]\'\"]*)
-    echo "CLAVIS_DB_PASSWORD contains a character the bundle .env cannot carry (\$, #, quote or whitespace): rotate the Neon password without it" >&2
-    exit 1 ;;
-esac
+# --- what the bundle .env can carry -------------------------------------------
+# These values are written there unquoted, and Compose's dotenv parser expands
+# `$`, treats ` #` as a comment and gives quotes a meaning of their own; no
+# quoting style carries arbitrary bytes through that file. The damage would be
+# silent, too: a service gets a password that is almost right, and the deploy
+# fails five minutes later on an authentication error with nothing pointing
+# here. Refuse loudly instead, naming every offender and never its value.
+#
+# DB_USER and DB_PASSWORD are the decoded parts of CLAVIS_DATABASE_URL, which is
+# what makes such bytes possible in them at all.
+unsafe=0
+for name in DB_USER DB_PASSWORD CLAVIS_DATABASE_URL CLAVIS_STORAGE_CONNECTION_STRING \
+  KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD KEYCLOAK_API_CLIENT_SECRET \
+  ROOT_USERNAME ROOT_EMAIL ROOT_PASSWORD RESEND_API_KEY; do
+  case "${!name:-}" in
+    *[\$\#[:space:]\'\"]*)
+      echo "${name} contains a character the bundle .env cannot carry (\$, #, a quote or whitespace): change it for one without" >&2
+      unsafe=1 ;;
+  esac
+done
+[ "$unsafe" -eq 0 ] || exit 1
 
 # --- realm --------------------------------------------------------------------
 echo "==> rendering the realm"
@@ -143,6 +153,7 @@ CLAVIS_APP_FQDN=${CLAVIS_APP_FQDN}
 CLAVIS_API_FQDN=${CLAVIS_API_FQDN}
 CLAVIS_AUTH_FQDN=${CLAVIS_AUTH_FQDN}
 CLAVIS_COMMIT=${DEPLOY_SHA}
+CLAVIS_RELEASE=${DEPLOY_RELEASE}
 
 CLAVIS_API_IMAGE=${CLAVIS_API_IMAGE}
 CLAVIS_APP_IMAGE=${CLAVIS_APP_IMAGE}
@@ -207,10 +218,13 @@ chmod 0600 "$STAGE/.env"
 
 tar -czf dist/bundle.tar.gz -C "$STAGE" .
 
+# `release` is what the host compares. It names the bundle too, so every deploy
+# is a new blob and blobfuse2 has no cached content to serve in its place.
 cat > dist/current.json <<EOF
 {
+  "release": "${DEPLOY_RELEASE}",
   "commit": "${DEPLOY_SHA}",
-  "bundle": "${DEPLOY_SHA}.tar.gz",
+  "bundle": "${DEPLOY_RELEASE}.tar.gz",
   "images": {
     "api": "${CLAVIS_API_IMAGE}",
     "app": "${CLAVIS_APP_IMAGE}",
@@ -219,4 +233,4 @@ cat > dist/current.json <<EOF
 }
 EOF
 
-echo "==> bundle ready ($(stat -c %s dist/bundle.tar.gz) bytes) for ${DEPLOY_SHA}"
+echo "==> bundle ready ($(stat -c %s dist/bundle.tar.gz) bytes) for ${DEPLOY_RELEASE}"

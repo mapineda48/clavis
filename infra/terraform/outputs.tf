@@ -23,14 +23,18 @@ output "issuer" {
   value       = "https://${local.auth_fqdn}/realms/clavis"
 }
 
+# Where the running droplet looks for its desired state. The deploy workflow
+# publishes to what these say, so that a change in the platform stack since the
+# last apply cannot send a bundle where no host reads.
 output "storage_account_name" {
-  description = "Storage account holding the deploy bundle and the attachments"
-  value       = local.storage_account_name
+  description = "Storage account the droplet reads the deploy bundle from"
+  sensitive   = true
+  value       = var.storage_account_name
 }
 
 output "deploy_container" {
   description = "Blob container the deploy bundle is published to"
-  value       = local.deploy_container
+  value       = var.deploy_container
 }
 
 output "deploy_prefix" {
@@ -38,19 +42,7 @@ output "deploy_prefix" {
   value       = var.deploy_prefix
 }
 
-output "attachments_container" {
-  description = "Blob container backing the attachments in production"
-  value       = azurerm_storage_container.attachments.name
-}
-
-output "attachments_connection_string" {
-  description = <<-EOT
-    Connection string the API uses in production. Carries an account SAS, not
-    the account key, and is consumed by the deploy workflow to build the bundle.
-  EOT
-  sensitive   = true
-  value = join(";", [
-    "BlobEndpoint=https://${local.storage_account_name}.blob.core.windows.net",
-    "SharedAccessSignature=${trimprefix(data.azurerm_storage_account_sas.attachments.sas, "?")}",
-  ])
+output "deploy_sas_expires_at" {
+  description = "When the running droplet loses access to the deploy container. Renewing means replacing it."
+  value       = terraform_data.deploy_sas_expiry.output
 }

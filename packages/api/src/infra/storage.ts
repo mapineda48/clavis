@@ -1,4 +1,4 @@
-import { BlobServiceClient } from '@azure/storage-blob'
+import { BlobServiceClient, StorageSharedKeyCredential } from '@azure/storage-blob'
 import type { AppConfig } from '../config/env.js'
 import { notFound } from '../lib/errors.js'
 import type { Logger } from './logger.js'
@@ -19,31 +19,57 @@ export interface Storage {
 
 /**
  * Attachment storage backed by Azure Blob Storage (Azurite in development).
- * The container is created idempotently during startup; if the service is not
- * ready yet, the creation is retried on the first real operation.
+ *
+ * Who owns the container depends on the credential, and the two cases cannot
+ * share a code path:
+ *
+ *  - An ACCOUNT KEY is what development uses against Azurite, where nothing
+ *    else creates the container. It is created idempotently during startup and,
+ *    if the emulator is not ready yet, retried on the first real operation.
+ *  - A SAS is what production uses, scoped to one container somebody else
+ *    provisioned. Azure refuses container-level operations to such a token
+ *    whatever permissions it carries: "Containers can't be created, deleted, or
+ *    listed" and "Container metadata and properties can't be read or written"
+ *    (https://learn.microsoft.com/rest/api/storageservices/create-user-delegation-sas).
+ *    Attempting the creation anyway answers 403 for ever, on every upload,
+ *    against a container that works perfectly well.
  */
 export async function createStorage(options: StorageOptions, log: Logger): Promise<Storage> {
   const service = BlobServiceClient.fromConnectionString(options.AZURE_STORAGE_CONNECTION_STRING)
   const container = service.getContainerClient(options.AZURE_STORAGE_CONTAINER)
 
+  // The SDK resolves the connection string to a credential, so its type is the
+  // answer; matching on the text of the string would be a second parser.
+  const ownsContainer = service.credential instanceof StorageSharedKeyCredential
   let containerReady = false
 
-  /** Makes sure the container exists (idempotent and memoized). */
+  /** Makes sure the container exists (idempotent and memoized). No-op under a SAS. */
   const ensureContainer = async (): Promise<void> => {
-    if (containerReady) return
+    if (!ownsContainer || containerReady) return
     await container.createIfNotExists()
     containerReady = true
   }
 
-  try {
+  /**
+   * Proves the container is reachable with this credential. Listing one blob
+   * rather than `getProperties()`: List Blobs is the only container-level read
+   * a container-scoped SAS allows, so the obvious call would report a healthy
+   * storage account as down.
+   */
+  const probe = async (): Promise<void> => {
     await ensureContainer()
+    await container.listBlobsFlat().byPage({ maxPageSize: 1 }).next()
+  }
+
+  try {
+    await probe()
     log.info({ container: options.AZURE_STORAGE_CONTAINER }, 'Attachment container available')
   } catch (error) {
     // Startup is not aborted: /api/health/ready will report it and the container
     // is retried on the first upload or download.
     log.warn(
       { err: error, container: options.AZURE_STORAGE_CONTAINER },
-      'Could not prepare the attachment container; it will be retried on demand',
+      'Could not reach the attachment container; it will be retried on demand',
     )
   }
 
@@ -80,11 +106,10 @@ export async function createStorage(options: StorageOptions, log: Logger): Promi
     async ping() {
       try {
         // `ensureContainer` is idempotent: besides checking that Azurite
-        // answers, it recreates the container if startup could not (or if the
-        // volume was wiped while the API was running). That way the probe does
+        // answers, the probe recreates the container if startup could not (or
+        // if the volume was wiped while the API was running). That way it does
         // not report "error" for something the service can fix by itself.
-        await ensureContainer()
-        await container.getProperties()
+        await probe()
         return true
       } catch (error) {
         containerReady = false

@@ -103,8 +103,15 @@ certificatesResolvers:
       # ahead of the HTTP-to-HTTPS redirection automatically.
       #
       # The cost is that the A record must already point here when the
-      # certificate is ordered. Terraform creates both records in the same apply
-      # that creates the droplet, with a 60 s TTL, and Traefik retries.
+      # certificate is ordered. Terraform creates the records in the same apply
+      # that creates the droplet, with a 60 s TTL, so they are normally there
+      # minutes before Traefik starts.
+      #
+      # If the order fails anyway, Traefik does NOT retry it: it logs the error
+      # and serves its built-in certificate until its configuration changes or it
+      # restarts. Its daily check only renews certificates it already has.
+      # scripts/wait-for-deploy.sh detects that, and running Deploy again fixes
+      # it, because every deploy recreates this container.
       httpChallenge:
         entryPoint: web
 

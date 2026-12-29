@@ -449,8 +449,10 @@ standard development connection string (`AZURE_STORAGE_CONNECTION_STRING`), whos
 `.env.example`. Swapping Azurite for a real Azure Storage account means changing that string and
 nothing else.
 
-Container: `AZURE_STORAGE_CONTAINER` = `clavis-attachments`, created by the `storage` service at
-startup if it does not exist (idempotent). The service exposes `upload`, `download`, `remove` and
+Container: `AZURE_STORAGE_CONTAINER` = `clavis-attachments`. With an account key, as in development,
+the `storage` service creates it at startup if it does not exist (idempotent). With a SAS, as in
+production, it never tries: Azure does not let a container-scoped token create the container or even
+read its properties, so Terraform provisions it and readiness lists one blob instead. The service exposes `upload`, `download`, `remove` and
 `ping`, and `ping` is one of the four checks behind `GET /api/health/ready`.
 
 **No feature uses it today.** The access-control base has nothing to attach. It stays wired, and

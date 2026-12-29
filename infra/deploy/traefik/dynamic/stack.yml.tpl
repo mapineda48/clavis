@@ -12,7 +12,12 @@ tls:
   options:
     default:
       minVersion: VersionTLS12
-      sniStrict: true
+      # Off on purpose. With it on, a host whose certificate order failed refuses
+      # the handshake outright, and the pipeline cannot tell that from a host that
+      # is not up yet. Off, Traefik answers with its built-in certificate, which
+      # wait-for-deploy.sh recognises and names. Nothing is exposed by it: no
+      # browser trusts that certificate, and routing still goes by Host().
+      sniStrict: false
       curvePreferences:
         - X25519
         - CurveP256

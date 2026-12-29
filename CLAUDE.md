@@ -39,8 +39,14 @@ documentation file names and commit messages.
 
 ### 3. Secrets
 
-- The **only** real secret in this project is `RESEND_API_KEY`. It lives in `.env`
-  only, which is in `.gitignore` and must **never** be committed.
+- The **only** real secret in local development is `RESEND_API_KEY`. It lives in
+  `.env` only, which is in `.gitignore` and must **never** be committed.
+- Deployment credentials follow one rule: administrative ones exist only on the
+  operator's machine; GitHub and the droplet get limited ones, declared in
+  `infra/terraform/platform` where a provider allows it. The full list is in
+  `docs/deployment.md`; a new credential goes in that table too.
+- The shared storage account's name is confidential. It arrives through
+  `TFSTATE_STORAGE_ACCOUNT` and must not appear in code, docs or logs.
 - `.env.example` is committed with development values, never with real ones.
 - Do not write passwords into the Keycloak theme, the code or the documentation.
   Always point at `.env.example` instead.
@@ -323,6 +329,37 @@ Every one of these cost a real failure. Do not rediscover them.
 
 Full detail in `docs/deployment.md`. The ones that bite hardest:
 
+- **Two stacks.** `infra/terraform` (EDGE) is destroyed after every demo and must
+  own nothing worth keeping. `infra/terraform/platform` (PLATFORM: database, blob
+  containers, DNS token) is applied by hand, **never** from a workflow: a Neon key
+  able to create it can delete other projects in the account.
+- The workflows run only from `main`: the `production` environment admits no
+  other branch, and Deploy refuses a `commit` that is not on it.
+- Run logs are **public**. GitHub masks only what it stores; anything fetched or
+  minted at run time goes through `mask` (`scripts/_ci.sh`) first. Masking is by
+  exact text, so a base64 copy is not covered.
+- Storage access is by user delegation SAS, **seven days at most**, one per
+  container. Every Infra run mints one, so the droplet ignores `user_data` and is
+  replaced on the hash of the same document **without** the SAS. Do not simplify
+  that pair away: either half alone replaces a live host on every apply or never
+  delivers a cloud-init change. Renewal is `apply` with `replace_droplet`.
+- A container-scoped SAS cannot create its container **or read its properties**.
+  `createIfNotExists()`/`getProperties()` in the API must stay behind the
+  account-key check in `infra/storage.ts`, or readiness is 503 for ever.
+- `azurerm_storage_container` reads the storage ACCOUNT on every refresh, which
+  the pipeline's identity cannot do. Do not move the containers to EDGE.
+- `terraform output -raw` prints nothing and exits **0** on an empty state. Use
+  `platform_output` from `scripts/_ci.sh`. Outputs also **survive** a failed
+  replacement: ask `droplet_in_state` whether there is a droplet, never
+  `droplet_ipv4`.
+- Traefik does **not** retry a failed ACME order: it serves its built-in
+  certificate until it restarts. Running Deploy again recreates it.
+  `sniStrict` stays **off**: with it on Traefik refuses the handshake instead, and
+  a failed order looks like a host that is not up yet.
+- `DPkg::Lock::Timeout` covers the dpkg lock only, not `apt-get update` nor the
+  download archive. In cloud-init every `apt-get` goes through `retry`.
+- Secrets written into the bundle `.env` cannot contain `$`, `#`, quotes or
+  whitespace. A new one goes in the check in `build-deploy-bundle.sh` too.
 - cloud-init runs `runcmd` with **dash**. `set -euxo pipefail` aborts on the
   `set` line itself and nothing below it runs; the only symptom is
   `cloud-init status: error` on a host where nothing was installed.
@@ -351,17 +388,22 @@ Full detail in `docs/deployment.md`. The ones that bite hardest:
   deploy and the demo users carry **fixed ids**.
 - `frameDeny: true` sends `X-Frame-Options: DENY` on `/silent-check-sso.html`
   and hangs the SPA on "checking session" with nothing logged. Use SAMEORIGIN.
-- Cloudflare's `/user/tokens/verify` does **not** evaluate the token's IP
-  condition, so it proves nothing as a preflight.
-- A redeploy of the **same commit** never reaches the host: reconcile converges
-  on the commit, and the overwritten bundle reads stale through blobfuse2.
-  Configuration-only changes (e.g. the cert resolver) need a new commit.
+- Cloudflare's `/user/tokens/verify` proves nothing as a preflight: it does not
+  know account-owned tokens and does **not** evaluate a token's IP condition.
+- The host converges on the **release** (`<commit>-<run>-<attempt>`), not on the
+  commit, and the release names the bundle. Comparing commits is how redeploys of
+  the same commit used to be ignored, and reusing a bundle name is how blobfuse2
+  served the previous one.
+- Keycloak creates its bootstrap admin only in the process that creates `master`,
+  and on an empty database that is the `keycloak-import` one-shot. It needs
+  `KC_BOOTSTRAP_ADMIN_*` as much as the server does.
 - A staging certificate **shadows** the production resolver even with one store
   per resolver: Traefik merges every store into one SNI map and never orders.
   Retire the staging store (local and blob) when flipping to production.
-- The Azure OIDC federated subjects embed the **repository name** (both
-  formats). Renaming the repo means updating both credentials, and the change
-  propagates eventually — expect AADSTS700213 flapping for a few minutes.
+- The Azure OIDC federated subject embeds the **repository name**. Renaming the
+  repo means updating it in the core repository that declares the identity, and
+  the change propagates eventually — expect AADSTS700213 flapping for a few
+  minutes.
 
 ### Mail
 
@@ -385,6 +427,8 @@ packages/app/     React 19 + Vite + keycloak-js (PKCE S256) + @tanstack/react-ro
 packages/shared/  The typed permission catalog: source of truth for API and SPA.
 infra/keycloak/   Realm template (__VAR__ placeholders) and the custom theme.
 infra/postgres/   Init for Keycloak's database.
+infra/terraform/  EDGE stack (ephemeral host) and platform/ (what survives it).
+infra/deploy/     What runs on the droplet: compose, systemd units, host scripts.
 scripts/          End-to-end verification suites.
 docs/             architecture.md, authentication.md, operations.md.
 ```

@@ -1,12 +1,16 @@
-# Terraform: creates, inspects or tears down the droplet and its DNS records.
+# Terraform, EDGE stack only: creates, inspects or tears down the droplet and
+# its DNS records.
+#
+# The database has a stack of its own (infra/terraform/platform) that no
+# workflow ever applies: see docs/deployment.md.
 #
 # Manual only. The stack is brought up on demand — typically for an interview —
 # and destroyed afterwards, so there is nothing to trigger automatically.
 #
 # Authentication to Azure is federated: no client secret is stored anywhere. The
-# repository was created after GitHub's 2026-07-15 cutover to immutable subject
-# claims, so the app registration carries BOTH subject formats and whichever one
-# GitHub actually sends is the one that matches.
+# credential matches GitHub's immutable subject, which carries the numeric ids of
+# the owner and the repository, for the `production` environment. That
+# environment only admits runs from main.
 
 name: Infra
 
@@ -19,8 +23,13 @@ on:
         default: plan
         type: choice
         options: [plan, apply, destroy]
+      replace_droplet:
+        description: With plan or apply, rebuild the droplet (renews its 7-day storage SAS)
+        required: false
+        default: false
+        type: boolean
       skip_acme_flush:
-        description: Destroy immediately, without waiting out the ACME backup window
+        description: Destroy or replace the droplet at once, without waiting out the ACME backup window
         required: false
         default: false
         type: boolean
@@ -56,69 +65,89 @@ jobs:
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
       TF_VAR_region: ${{ vars.DROPLET_REGION }}
       TF_VAR_droplet_size: ${{ vars.DROPLET_SIZE }}
+      TF_VAR_zone_name: mapineda48.com
+      TFSTATE_STORAGE_ACCOUNT: ${{ secrets.TFSTATE_STORAGE_ACCOUNT }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Terraform
-        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: 1.15.7
+          terraform_version: 1.17.2
           terraform_wrapper: false
 
-      # Optional access lists arrive as comma-separated strings and become HCL
-      # lists. Both default to closed when the variable is unset.
-      - name: Build the access lists
+      # A comma-separated string becomes an HCL list; unset means closed.
+      #
+      # The secret wins over the variable of the same name, because the value is
+      # typically somebody's home address and a variable is printed in clear in
+      # the header of every step that receives it. Each entry is masked too: the
+      # plan prints them one by one.
+      - name: Build the SSH access list
+        env:
+          SSH_ALLOWED_CIDRS: ${{ secrets.SSH_ALLOWED_CIDRS || vars.SSH_ALLOWED_CIDRS }}
         run: |
-          to_hcl() {
-            [ -z "$1" ] && { echo '[]'; return; }
-            echo "$1" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(length > 0))'
-          }
-          {
-            echo "TF_VAR_ssh_allowed_cidrs=$(to_hcl '${{ vars.SSH_ALLOWED_CIDRS }}')"
-            admin=$(to_hcl '${{ vars.ADMIN_ALLOWED_CIDRS }}')
-            [ "$admin" = "[]" ] && admin='["127.0.0.1/32"]'
-            echo "TF_VAR_admin_allowed_cidrs=$admin"
-          } >> "$GITHUB_ENV"
+          . "$GITHUB_WORKSPACE/scripts/_ci.sh"
+          cidrs=$(printf '%s' "$SSH_ALLOWED_CIDRS" \
+            | jq -Rsc 'split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(length > 0))')
+          for cidr in $(printf '%s' "$cidrs" | jq -r '.[]'); do mask "$cidr"; done
+          echo "TF_VAR_ssh_allowed_cidrs=$cidrs" >> "$GITHUB_ENV"
 
       - name: Azure login (OIDC)
-        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # Declared in the platform stack rather than stored in GitHub, so what it
+      # can do is readable in the repository. Unlike the SAS further down it is
+      # needed by most of the steps from here on, `destroy` included, which is
+      # why it travels through GITHUB_ENV. Masked first.
+      - name: Read the DNS token from the platform stack
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/_ci.sh"
+          platform_init
+          token=$(platform_output cloudflare_dns_token)
+          mask "$token"
+          echo "CLOUDFLARE_API_TOKEN=$token" >> "$GITHUB_ENV"
+
       # `plan` never authenticates a CREATE, so a token that cannot write shows
       # up halfway through `apply` — after the droplet already exists — as a
       # bare "401 Unauthorized". Failing here instead, with a message that names
       # the likely cause, is worth the two seconds.
-      # A real write, deliberately, not /user/tokens/verify.
       #
-      # Verified the hard way: `verify` returns success even from a source the
-      # token's Client IP Address Filtering condition rejects, so it is worth
-      # nothing as a preflight. Only an actual write proves the token can do the
-      # thing the apply is about to ask of it.
+      # A real write, deliberately, not /user/tokens/verify. That endpoint only
+      # knows user tokens and this one belongs to the account; and even for a
+      # user token it answers success from a source that the token's Client IP
+      # Address Filtering then rejects. Only a write proves the token can do what
+      # the apply is about to ask of it.
+      #
+      # Under `.clavis`, like every record this repository owns: the zone is
+      # shared with other sites. The content carries the run id so that a record
+      # a cancelled run left behind cannot make every later preflight fail as a
+      # duplicate.
       - name: Preflight the Cloudflare token
-        env:
-          ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
         run: |
-          zone="${ZONE_ID:-$(curl -s -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/zones?name=${{ vars.CLOUDFLARE_ZONE_NAME || 'mapineda48.com' }}" \
-            | jq -r '.result[0].id // empty')}"
-          [ -n "$zone" ] || { echo "::error::Could not even read the zone with this token."; exit 1; }
+          zone=$(curl -s -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/zones?name=${TF_VAR_zone_name}" \
+            | jq -r '.result[0].id // empty')
+          [ -n "$zone" ] || { echo "::error::Could not even read the zone with this token. It is declared in infra/terraform/platform."; exit 1; }
+          record=$(jq -nc \
+            --arg name "_terraform-preflight.clavis.${TF_VAR_zone_name}" \
+            --arg content "preflight-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            '{type: "TXT", name: $name, content: $content, ttl: 60}')
           resp=$(curl -s -X POST -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            -H 'Content-Type: application/json' \
-            --data '{"type":"TXT","name":"_terraform-preflight","content":"preflight","ttl":60}' \
+            -H 'Content-Type: application/json' --data "$record" \
             "https://api.cloudflare.com/client/v4/zones/${zone}/dns_records")
           id=$(echo "$resp" | jq -r '.result.id // empty')
           if [ -z "$id" ]; then
             echo "$resp" | jq -c '{success, errors: [.errors[]?.message]}'
-            echo "::error::The Cloudflare token cannot write to the zone from this runner. If it works from your own machine, it has Client IP Address Filtering set — GitHub-hosted runners have no stable address, so the filter has to go or a separate unfiltered token is needed."
+            echo "::error::The Cloudflare token cannot write to the zone from this runner. If it works from your own machine, somebody added Client IP Address Filtering to it: GitHub-hosted runners have no stable address, so the filter has to go."
             exit 1
           fi
           curl -s -X DELETE -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
@@ -129,45 +158,77 @@ jobs:
         run: terraform fmt -check -recursive
 
       - name: Init
-        run: terraform init -lockfile=readonly
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/_ci.sh"
+          tf_init .
 
       - name: Validate
         run: terraform validate
 
+      # A new SAS every run, and by itself it changes nothing: only a droplet
+      # being CREATED picks it up (see main.tf). Minted here rather than earlier
+      # so that it exists for as few steps as possible: `apply` takes every
+      # variable from the saved plan, and `destroy` creates no droplet.
       - name: Plan
         if: inputs.action != 'destroy'
-        run: terraform plan -out=tfplan
+        env:
+          REPLACE_DROPLET: ${{ inputs.replace_droplet }}
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/_ci.sh"
+          account=$(platform_output storage_account_name)
+          container=$(platform_output deploy_container)
+          mask "$account"
+          # Read the bundles, and create or overwrite the ACME stores. No delete:
+          # nothing on the host removes a blob.
+          mint_container_sas "$account" "$container" rcwl
+          export TF_VAR_storage_account_name="$account"
+          export TF_VAR_deploy_container="$container"
+          export TF_VAR_deploy_container_sas="$SAS_TOKEN"
+          export TF_VAR_deploy_container_sas_expires_at="$SAS_EXPIRES_AT"
+          args=(-out=tfplan)
+          if [ "$REPLACE_DROPLET" = "true" ]; then args+=(-replace=digitalocean_droplet.main); fi
+          terraform plan "${args[@]}"
+
+      # A live droplet is about to disappear, and with it anything Traefik issued
+      # in the last few minutes. That happens on `destroy` and just as much on an
+      # `apply` whose plan replaces it. Nothing can reach the host to ask for a
+      # backup (no SSH by design), so time is the only lever: the backup timer
+      # fires every 10 minutes (AccuracySec=30s, so a tick lands within ~630s
+      # plus the run itself), and waiting 12 minutes from now means one tick
+      # happens before the droplet dies. What that tick then achieves cannot be
+      # observed from here — if the blob mount is dead, or its SAS has expired,
+      # the backup fails and the wait buys nothing; the path unit publishing on
+      # rewrite is the primary mechanism and this window only covers its
+      # coalesced-inotify gap. Let's Encrypt grants five certificates per week
+      # for the same names; twelve minutes of droplet-hours is the cheap side of
+      # that trade. `skip_acme_flush` is the escape hatch when nothing was issued
+      # recently.
+      #
+      # A state that cannot be read fails here rather than skipping the wait: a
+      # transient storage error would otherwise lose it silently, and the
+      # destroy right after can succeed on its own retry.
+      - name: Wait out the ACME backup window before losing the droplet
+        if: inputs.action != 'plan' && !inputs.skip_acme_flush
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/_ci.sh"
+          droplet_in_state .
+          if [ "$DROPLET_EXISTS" != true ]; then echo "no droplet in the state, nothing to wait for"; exit 0; fi
+          if [ "$ACTION" = apply ]; then
+            # The JSON form of a plan holds sensitive values in clear, so it goes
+            # through a variable and a pipe, never to the log.
+            plan=$(terraform show -json tfplan)
+            deletes=$(printf '%s' "$plan" | jq -r '[.resource_changes[]?
+              | select(.address == "digitalocean_droplet.main") | .change.actions[]] | index("delete") != null')
+            if [ "$deletes" != true ]; then echo "the plan keeps the droplet, nothing to wait for"; exit 0; fi
+          fi
+          echo "The droplet is about to go: waiting 12 minutes so the 10-minute backup timer gets one tick."
+          sleep 720
 
       - name: Apply
         if: inputs.action == 'apply'
         run: terraform apply -auto-approve tfplan
-
-      # The droplet is about to disappear, and with it anything Traefik issued
-      # in the last few minutes. Nothing can reach the host to ask for a backup
-      # — no SSH by design — so time is the only lever: the backup timer fires
-      # every 10 minutes (AccuracySec=30s, so a tick lands within ~630s plus
-      # the run itself), and waiting 12 minutes from now means one tick happens
-      # before the droplet dies. What that tick then achieves cannot be
-      # observed from here — if the blob mount is dead the backup fails and the
-      # wait buys nothing; the path unit publishing on rewrite is the primary
-      # mechanism and this window only covers its coalesced-inotify gap. Let's
-      # Encrypt grants five certificates per week for the same names; twelve
-      # minutes of droplet-hours is the cheap side of that trade.
-      # `skip_acme_flush` is the escape hatch when nothing was issued recently.
-      #
-      # `output -json`, not `-raw … || true`: an empty state (no droplet,
-      # nothing to wait for) must not look like an unreadable one. A transient
-      # storage error would silently skip the wait, and the destroy right after
-      # can succeed on its own retry — the one path where "the destroy would
-      # fail first anyway" is false.
-      - name: Wait out the ACME backup window before tearing down
-        if: inputs.action == 'destroy' && !inputs.skip_acme_flush
-        run: |
-          outputs=$(terraform output -json)
-          ip=$(printf '%s' "$outputs" | jq -r '.droplet_ipv4.value // empty')
-          if [ -z "$ip" ]; then echo "no droplet in state, nothing to wait for"; exit 0; fi
-          echo "Droplet ${ip} exists: waiting 12 minutes so the 10-minute backup timer gets one tick."
-          sleep 720
 
       - name: Destroy
         if: inputs.action == 'destroy'
@@ -184,6 +245,9 @@ jobs:
             echo "| Droplet | \`$(terraform output -raw droplet_ipv4)\` |"
             echo "| App | $(terraform output -raw app_url) |"
             echo "| Auth | $(terraform output -raw auth_url) |"
+            echo "| Storage SAS expires | $(terraform output -raw deploy_sas_expires_at) |"
             echo
-            echo "The host converges on whatever \`deploy\` last published; it polls every 60 s."
+            echo "Run **Deploy** next. The host polls every 60 s and would converge on"
+            echo "whatever was last published, but that bundle carries an attachments SAS"
+            echo "of its own that is good for a week at most."
           } >> "$GITHUB_STEP_SUMMARY"

@@ -17,7 +17,7 @@ set -euo pipefail
 MOUNT=/mnt/deploy
 BASE="${MOUNT}/${CLAVIS_DEPLOY_PREFIX}"
 STACK=/opt/clavis/stack
-STATE=/var/lib/clavis/deployed-commit
+STATE=/var/lib/clavis/deployed-release
 
 log() { echo "reconcile: $*"; }
 
@@ -36,7 +36,7 @@ mountpoint -q "$MOUNT" || { echo "reconcile: $MOUNT is not a mount point" >&2; e
 # nineteen minutes later. Deploys simply stop happening, and nothing reports an
 # error, because from the host's point of view there is nothing new to do.
 #
-# The bundle itself still comes through the mount: its name carries the commit,
+# The bundle itself still comes through the mount: its name carries the release,
 # so a new deploy is a new filename and stale content is impossible.
 # One cleanup handler for the whole script: a second `trap ... EXIT` would
 # silently replace this one and leak the staging directory.
@@ -55,22 +55,53 @@ cleanup() {
 trap cleanup EXIT
 
 SAS=$(sed -n 's/^[[:space:]]*sas:[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' /etc/blobfuse2.yaml)
+status=000
+code=""
 if [ -n "$SAS" ]; then
   POINTER_URL="https://${CLAVIS_STORAGE_ACCOUNT}.blob.core.windows.net/${CLAVIS_DEPLOY_CONTAINER}/${CLAVIS_DEPLOY_PREFIX}/current.json?${SAS#\?}"
-  curl -fsS --max-time 30 -H 'Cache-Control: no-cache' -o "$CURRENT_JSON" "$POINTER_URL" || : > "$CURRENT_JSON"
+  # No -f: the status is the answer, and curl still exits non-zero (and prints
+  # 000) when there was no answer at all.
+  answer=$(curl -sS --max-time 30 -H 'Cache-Control: no-cache' -o "$CURRENT_JSON" \
+    -w '%{http_code} %header{x-ms-error-code}' "$POINTER_URL") || true
+  read -r status code <<<"$answer" || true
 fi
 
-# Fall back to the mount only if the direct read failed outright, so a transient
-# network problem degrades to "possibly stale" instead of "no deploys at all".
-if [ ! -s "$CURRENT_JSON" ]; then
-  log "could not read the pointer over HTTPS; falling back to the mount (may be stale)"
-  [ -s "${BASE}/current.json" ] || { log "no desired state published yet"; exit 0; }
-  cp "${BASE}/current.json" "$CURRENT_JSON"
-fi
+case "$status" in
+  200) ;;
+  # Only a missing BLOB means that nothing was published. The container missing
+  # is a 404 as well, and that one is a broken installation.
+  404)
+    if [ "$code" = BlobNotFound ]; then log "no desired state published yet"; exit 0; fi
+    echo "reconcile: the deploy container cannot be read (HTTP 404 ${code:-without an error code})" >&2
+    exit 1 ;;
+  # The SAS lives seven days and this host cannot renew it: it was delivered in
+  # user-data, which is immutable. Falling back to the mount would be worse than
+  # useless, because the mount uses the same SAS: every read fails there too, and
+  # "the pointer is not there" used to be read as "nothing published", exit 0,
+  # every minute, for ever. The running stack is unaffected, so fail and say so.
+  401|403)
+    echo "reconcile: storage refused this host's SAS (HTTP ${status} ${code}); it has most likely expired. Run Infra with action=apply and replace_droplet=true." >&2
+    exit 1 ;;
+  # Anything else is the network or Azure having a moment, and the mount is
+  # worth a try only on a host that has nothing yet. Once a release is recorded,
+  # a stale pointer names an OLDER one, and following it would roll the stack
+  # back. Staying put costs a minute; the timer asks again.
+  *)
+    if [ -s "$STATE" ]; then
+      echo "reconcile: could not read the pointer over HTTPS (HTTP ${status}); staying on $(cat "$STATE")" >&2
+      exit 1
+    fi
+    log "could not read the pointer over HTTPS (HTTP ${status}); falling back to the mount (may be stale)"
+    [ -s "${BASE}/current.json" ] || { echo "reconcile: the pointer is not readable through the mount either" >&2; exit 1; }
+    cp "${BASE}/current.json" "$CURRENT_JSON" ;;
+esac
 
-commit=$(jq -r '.commit // empty' "$CURRENT_JSON")
+# The release, not the commit. A bundle also carries configuration and a storage
+# SAS that expires, so the same commit published again IS something new to do;
+# comparing commits is how a re-deploy used to be ignored for ever.
+release=$(jq -r '.release // empty' "$CURRENT_JSON")
 bundle=$(jq -r '.bundle // empty' "$CURRENT_JSON")
-[ -n "$commit" ] && [ -n "$bundle" ] || { echo "reconcile: current.json is malformed" >&2; exit 1; }
+[ -n "$release" ] && [ -n "$bundle" ] || { echo "reconcile: current.json is malformed" >&2; exit 1; }
 
 # Converged means every DECLARED service is running — a SUBSET test, not set
 # equality, and the difference is a live stack: `config --services` filters
@@ -81,7 +112,7 @@ bundle=$(jq -r '.bundle // empty' "$CURRENT_JSON")
 # killing every live session each cycle, on a host nothing can SSH into.
 #
 # The old "at least one container answers" test failed the other way: a stack
-# that lost its api to an OOM kill still matched the recorded commit and read
+# that lost its api to an OOM kill still matched the recorded release and read
 # as "nothing to do" while the timer reported success. A missing service is
 # logged BY NAME, because otherwise a convergence loop looks exactly like a
 # normal deploy in the journal.
@@ -97,12 +128,12 @@ running() {
   return 1
 }
 
-if [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$commit" ] && running; then
-  log "already on ${commit}, nothing to do"
+if [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$release" ] && running; then
+  log "already on ${release}, nothing to do"
   exit 0
 fi
 
-log "converging on ${commit} (bundle ${bundle})"
+log "converging on ${release}"
 
 BUNDLE_PATH="${BASE}/bundles/${bundle}"
 [ -s "$BUNDLE_PATH" ] || { echo "reconcile: bundle $BUNDLE_PATH is missing" >&2; exit 1; }
@@ -169,8 +200,8 @@ docker compose --profile import run --rm --no-deps keycloak-import
 log "starting"
 docker compose up -d --force-recreate --remove-orphans --wait --wait-timeout 300
 
-printf '%s' "$commit" > "$STATE"
-log "converged on ${commit}"
+printf '%s' "$release" > "$STATE"
+log "converged on ${release}"
 
 # Free the disk the previous release's images are holding. The droplet is small
 # and every deploy adds three more layers sets.
