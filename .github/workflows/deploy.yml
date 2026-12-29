@@ -4,7 +4,7 @@
 # current.json to a private blob container; a systemd timer on the host notices
 # within a minute and converges. Rolling back is republishing an older bundle.
 #
-# The four assertions at the end are the point of this workflow. "The container
+# The five assertions at the end are the point of this workflow. "The container
 # is up" and "HTTP 200" are both worthless here: Traefik serves a self-signed
 # certificate rather than crashing when its ACME store is unreadable, and a
 # misrouted health probe is answered by the SPA with 200 and some HTML.
@@ -38,10 +38,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # `droplet_ipv4` is the signal because `terraform destroy` removes the outputs
-  # from the state, the droplet is the resource a deploy actually needs (it is
-  # the convergence host and the DNS target), and a half-destroyed state that
-  # still holds, say, a DNS record must still read as "no infrastructure".
+  # The droplet RESOURCE is the signal: it is the convergence host and the DNS
+  # target, so a half-destroyed state that still holds, say, a DNS record must
+  # read as "no infrastructure", and so must one whose outputs survived a
+  # replacement that failed halfway.
   #
   # The intent: `workflow_run` fires on every push to main while the stack is
   # down most of the time, so a missing droplet has to be a clean skip rather
@@ -107,31 +107,33 @@ jobs:
           terraform_version: 1.17.2
           terraform_wrapper: false
 
-      # `output -json` rather than `output -raw … || true`, because the two
-      # failures must not look alike: it exits 0 with `{}` when the state simply
-      # has no outputs (a real teardown, the clean skip) and non-zero when the
-      # state cannot be READ at all — written by a newer Terraform, a transient
-      # Azure Storage 5xx, corruption. `|| true` collapsed both into an empty
-      # droplet and reported a green skip, silently losing the deploy.
+      # Two failures that must not look alike: a state with no droplet is a clean
+      # skip, a state that cannot be READ (written by a newer Terraform, a
+      # transient Azure Storage 5xx, corruption) has to fail. `|| true` once
+      # collapsed both into a green skip and silently lost the deploy.
       - name: Look for a droplet in the state
         id: check
         run: |
           . scripts/_ci.sh
           tf_init infra/terraform >/dev/null
-          outputs=$(terraform -chdir=infra/terraform output -json)
-          droplet=$(printf '%s' "$outputs" | jq -r '.droplet_ipv4.value // empty')
-          if [ -n "$droplet" ]; then
+          droplet_in_state infra/terraform
+          if [ "$DROPLET_EXISTS" = true ]; then
             # The droplet reads what is published here with a SAS that was baked
             # in when it was created and lives seven days. Past that it cannot
             # see a new bundle, so publishing one would end twenty minutes later
             # in a timeout that says nothing about the cause.
+            outputs=$(terraform -chdir=infra/terraform output -json)
             expires=$(printf '%s' "$outputs" | jq -r '.deploy_sas_expires_at.value // empty')
+            if [ -z "$expires" ]; then
+              echo "::error::There is a droplet, but the last Infra apply did not finish: the state does not say when its storage access ends. Run Infra with action=apply, then deploy again."
+              exit 1
+            fi
             if [ "$(date -u -d "$expires" +%s)" -le "$(date -u -d '+1 hour' +%s)" ]; then
               echo "::error::The droplet's access to the deploy container ends at ${expires}. Run Infra with action=apply and replace_droplet=true, then deploy again."
               exit 1
             fi
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "infrastructure is up, droplet ${droplet}, storage access until ${expires}"
+            echo "infrastructure is up, storage access until ${expires}"
             exit 0
           fi
           # An absent droplet is a SKIP, not a failure: exit 0 and let `needs`

@@ -48,6 +48,23 @@ platform_output() {
   printf '%s' "$value"
 }
 
+# Whether a stack's state holds the droplet. $1 = stack directory, already
+# initialised. Leaves `true` or `false` in DROPLET_EXISTS, and fails when the
+# state cannot be READ, which must never pass for "no droplet".
+#
+# The resource, not the `droplet_ipv4` output: when a replacement fails after
+# destroying the old droplet, the output is still there with its address.
+#
+# `state pull` rather than `state list`, because the latter exits 1 both for a
+# state that does not exist yet and for one it cannot read. The whole state goes
+# through a pipe and is never printed.
+droplet_in_state() {
+  local state
+  state=$(terraform -chdir="$1" state pull) || return 1
+  DROPLET_EXISTS=$(printf '%s' "$state" | jq -rs '[.[].resources[]?
+    | select(.type == "digitalocean_droplet" and .name == "main") | .instances[]?] | length > 0')
+}
+
 # Mints a SAS for one container. $1 = account, $2 = container, $3 = permissions,
 # which should be the fewest its holder can work with.
 # Leaves it in SAS_TOKEN and its expiry in SAS_EXPIRES_AT instead of printing it.

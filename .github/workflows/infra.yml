@@ -8,9 +8,9 @@
 # and destroyed afterwards, so there is nothing to trigger automatically.
 #
 # Authentication to Azure is federated: no client secret is stored anywhere. The
-# repository was created after GitHub's 2026-07-15 cutover to immutable subject
-# claims, so the app registration carries BOTH subject formats and whichever one
-# GitHub actually sends is the one that matches.
+# credential matches GitHub's immutable subject, which carries the numeric ids of
+# the owner and the repository, for the `production` environment. That
+# environment only admits runs from main.
 
 name: Infra
 
@@ -29,7 +29,7 @@ on:
         default: false
         type: boolean
       skip_acme_flush:
-        description: Destroy immediately, without waiting out the ACME backup window
+        description: Destroy or replace the droplet at once, without waiting out the ACME backup window
         required: false
         default: false
         type: boolean
@@ -189,36 +189,46 @@ jobs:
           if [ "$REPLACE_DROPLET" = "true" ]; then args+=(-replace=digitalocean_droplet.main); fi
           terraform plan "${args[@]}"
 
+      # A live droplet is about to disappear, and with it anything Traefik issued
+      # in the last few minutes. That happens on `destroy` and just as much on an
+      # `apply` whose plan replaces it. Nothing can reach the host to ask for a
+      # backup (no SSH by design), so time is the only lever: the backup timer
+      # fires every 10 minutes (AccuracySec=30s, so a tick lands within ~630s
+      # plus the run itself), and waiting 12 minutes from now means one tick
+      # happens before the droplet dies. What that tick then achieves cannot be
+      # observed from here — if the blob mount is dead, or its SAS has expired,
+      # the backup fails and the wait buys nothing; the path unit publishing on
+      # rewrite is the primary mechanism and this window only covers its
+      # coalesced-inotify gap. Let's Encrypt grants five certificates per week
+      # for the same names; twelve minutes of droplet-hours is the cheap side of
+      # that trade. `skip_acme_flush` is the escape hatch when nothing was issued
+      # recently.
+      #
+      # A state that cannot be read fails here rather than skipping the wait: a
+      # transient storage error would otherwise lose it silently, and the
+      # destroy right after can succeed on its own retry.
+      - name: Wait out the ACME backup window before losing the droplet
+        if: inputs.action != 'plan' && !inputs.skip_acme_flush
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/_ci.sh"
+          droplet_in_state .
+          if [ "$DROPLET_EXISTS" != true ]; then echo "no droplet in the state, nothing to wait for"; exit 0; fi
+          if [ "$ACTION" = apply ]; then
+            # The JSON form of a plan holds sensitive values in clear, so it goes
+            # through a variable and a pipe, never to the log.
+            plan=$(terraform show -json tfplan)
+            deletes=$(printf '%s' "$plan" | jq -r '[.resource_changes[]?
+              | select(.address == "digitalocean_droplet.main") | .change.actions[]] | index("delete") != null')
+            if [ "$deletes" != true ]; then echo "the plan keeps the droplet, nothing to wait for"; exit 0; fi
+          fi
+          echo "The droplet is about to go: waiting 12 minutes so the 10-minute backup timer gets one tick."
+          sleep 720
+
       - name: Apply
         if: inputs.action == 'apply'
         run: terraform apply -auto-approve tfplan
-
-      # The droplet is about to disappear, and with it anything Traefik issued
-      # in the last few minutes. Nothing can reach the host to ask for a backup
-      # — no SSH by design — so time is the only lever: the backup timer fires
-      # every 10 minutes (AccuracySec=30s, so a tick lands within ~630s plus
-      # the run itself), and waiting 12 minutes from now means one tick happens
-      # before the droplet dies. What that tick then achieves cannot be
-      # observed from here — if the blob mount is dead the backup fails and the
-      # wait buys nothing; the path unit publishing on rewrite is the primary
-      # mechanism and this window only covers its coalesced-inotify gap. Let's
-      # Encrypt grants five certificates per week for the same names; twelve
-      # minutes of droplet-hours is the cheap side of that trade.
-      # `skip_acme_flush` is the escape hatch when nothing was issued recently.
-      #
-      # `output -json`, not `-raw … || true`: an empty state (no droplet,
-      # nothing to wait for) must not look like an unreadable one. A transient
-      # storage error would silently skip the wait, and the destroy right after
-      # can succeed on its own retry — the one path where "the destroy would
-      # fail first anyway" is false.
-      - name: Wait out the ACME backup window before tearing down
-        if: inputs.action == 'destroy' && !inputs.skip_acme_flush
-        run: |
-          outputs=$(terraform output -json)
-          ip=$(printf '%s' "$outputs" | jq -r '.droplet_ipv4.value // empty')
-          if [ -z "$ip" ]; then echo "no droplet in state, nothing to wait for"; exit 0; fi
-          echo "Droplet ${ip} exists: waiting 12 minutes so the 10-minute backup timer gets one tick."
-          sleep 720
 
       - name: Destroy
         if: inputs.action == 'destroy'
